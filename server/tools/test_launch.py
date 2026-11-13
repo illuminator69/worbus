@@ -961,6 +961,111 @@ def t_stop_request_takes_no_lock() -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+ROOT_REFUSAL = (
+    '[worbus] refusing to start: the server is running as root, so every album it files would '
+    'belong to root. Set the compose file\'s "user:" to your own uid and gid (INSTALL.md, step 3), '
+    'or set WORBUS_ALLOW_ROOT=true if root in this container is not root on your machine.')
+ROOT_ALLOWED = "[worbus] running as root because WORBUS_ALLOW_ROOT is set"
+
+
+def _run_as_uid(uid: int, **env: str):
+    """main() with os.geteuid answering `uid`. Returns (rc or None if it kept running, lines,
+    whether the data root was made, whether a child started)."""
+    sc = Scratch(**env)
+    out = Capture()
+    real = os.geteuid
+    os.geteuid = lambda: uid
+    try:
+        th, result = run_main_in_thread(sc, FakeClock(), out)
+        th.join(5)
+        running = th.is_alive()
+        if running:
+            wait_for(lambda: wl.LAST_SUPERVISOR is not None, what="the supervisor")
+            wait_for(lambda: sc.lines("hub-starts") and sc.lines("lb-starts"), what="both children")
+        made = sc.root.exists()
+        started = bool(sc.lines("hub-starts") or sc.lines("lb-starts"))
+        if running:
+            wl.LAST_SUPERVISOR.request_stop()
+            th.join(60)
+        if "error" in result:
+            raise AssertionError(result["error"])
+        return (None if running else result.get("rc")), out.snapshot(), made, started
+    finally:
+        os.geteuid = real
+        sc.cleanup()
+
+
+def t_root_refused() -> list[str]:
+    f: list[str] = []
+    # Root with no switch, and with every value that is not "true": refused before anything
+    # is made on disk, and the refusal is the last line.
+    for label, env in (("no switch", {}), ("switch 1", {"WORBUS_ALLOW_ROOT": "1"}),
+                       ("switch yes", {"WORBUS_ALLOW_ROOT": "yes"}),
+                       ("switch empty", {"WORBUS_ALLOW_ROOT": ""}),
+                       ("switch false", {"WORBUS_ALLOW_ROOT": "false"})):
+        rc, lines, made, started = _run_as_uid(0, **env)
+        last = lines[-1] if lines else ""
+        if rc != 1:
+            f.append(f"root, {label}: main returned {rc!r}, expected 1")
+        if last != ROOT_REFUSAL:
+            f.append(f"root, {label}: the last line is {last!r}")
+        if made:
+            f.append(f"root, {label}: the data root was made before the refusal")
+        if started:
+            f.append(f"root, {label}: a child was started")
+    return f
+
+
+def t_root_allowed_by_switch() -> list[str]:
+    f: list[str] = []
+    for label, value in (("true", "true"), ("quoted by an env file", '"true"'), ("TRUE", "TRUE")):
+        rc, lines, _made, started = _run_as_uid(0, WORBUS_ALLOW_ROOT=value)
+        if rc is not None or not started:
+            f.append(f"root, switch {label}: the server did not start (rc {rc!r})")
+        if lines.count(ROOT_ALLOWED) != 1:
+            f.append(f"root, switch {label}: {lines.count(ROOT_ALLOWED)} 'running as root' lines, expected 1")
+        if ROOT_REFUSAL in lines:
+            f.append(f"root, switch {label}: refused all the same")
+    # Not root: neither sentence, with or without the switch.
+    for label, env in (("no switch", {}), ("with the switch", {"WORBUS_ALLOW_ROOT": "true"})):
+        rc, lines, _made, started = _run_as_uid(1000, **env)
+        if rc is not None or not started:
+            f.append(f"uid 1000, {label}: the server did not start (rc {rc!r})")
+        if any("root" in ln for ln in lines if ln.startswith("[worbus]")):
+            f.append(f"uid 1000, {label}: a launcher line mentions root: "
+                     f"{[ln for ln in lines if ln.startswith('[worbus]') and 'root' in ln]!r}")
+    return f
+
+
+def t_cut_never_keeps_part_of_a_quoted_secret() -> list[str]:
+    """Q-146: a line cut at the cap inside a quoted value that itself holds a space or one of
+    `"',;&` used to keep the value's first words (the walk back stopped at the first of them)."""
+    f: list[str] = []
+    cases = (
+        ('double-quoted value with spaces and a comma',
+         'ok {"user":"bob","password":"hunter two, and mo', '"password":', "hunter"),
+        ('single-quoted value with a space',
+         "ok password='hunter two and mo", "password=", "hunter"),
+        ('a value holding an ampersand and a semicolon',
+         'ok {"token":"abc&def;ghi jk', '"token":', "abc"),
+    )
+    for label, text, must_keep, must_not_keep in cases:
+        kept, dropped = wl._trim_cut(text)
+        if kept + dropped != text:
+            f.append(f"{label}: kept + dropped is not the line")
+        if must_not_keep in kept:
+            f.append(f"{label}: part of the value is kept: {kept!r}")
+        if must_keep not in kept:
+            f.append(f"{label}: the words before the value were lost: {kept!r}")
+    # Unchanged where the quotes before the cut are balanced.
+    for text, want in (('a "b" c dee', 'a "b" c '), ("?t=abcdef", ""), ('say "hi", then go', 'say "hi", then '),
+                       ("it's fine and don't worry abc", "it's fine and don't worry ")):
+        kept, _dropped = wl._trim_cut(text)
+        if kept != want:
+            f.append(f"balanced {text!r}: kept {kept!r}, expected {want!r}")
+    return f
+
+
 TESTS = (
     ("fills_both_halves_from_three", t_fills_both_halves_from_three),
     ("env_wins_where_set", t_env_wins_where_set),
@@ -979,6 +1084,9 @@ TESTS = (
     ("write_error_keeps_draining", t_write_error_keeps_draining),
     ("stop_request_takes_no_lock", t_stop_request_takes_no_lock),
     ("long_line_relayed", t_long_line_relayed),
+    ("root_refused", t_root_refused),
+    ("root_allowed_by_switch", t_root_allowed_by_switch),
+    ("cut_never_keeps_part_of_a_quoted_secret", t_cut_never_keeps_part_of_a_quoted_secret),
 )
 
 

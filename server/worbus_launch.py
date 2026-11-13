@@ -88,6 +88,16 @@ def _set(env: dict, name: str) -> bool:
     return bool(_value(env, name))
 
 
+def _flag(env: dict, name: str) -> bool:
+    """A switch is on only when it says `true` (any case; an env file's quotes around
+    it are taken off). `1`, `yes` and an empty value are off: a switch that lifts a
+    refusal must be meant."""
+    v = str(env.get(name) or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v.lower() == "true"
+
+
 def _service_secret(env: dict, root: Path) -> str:
     """HUB_TOKEN when set, else LB_BOT_HUB_TOKEN when set, else the side file,
     minted (32 random bytes as 64 hex, mode 0600) when absent. Both set apart is a
@@ -390,10 +400,21 @@ class Supervisor:
 def _trim_cut(text: str) -> tuple[str, str]:
     """A line cut at the cap may end inside a credential (`https://bob:hun`,
     `"password":"hun`), which no rule then recognises: drop that last unfinished
-    piece, back to a space or one of `"',;&`. Returns (kept, dropped)."""
+    piece, back to a space or one of `"',;&`. A quoted value may itself hold one of
+    those (`"password":"hunter two, and mo`), and stopping there would keep its first
+    words (Q-146): so while a quote is left open in what is kept, everything from that
+    quote on is dropped too. An apostrophe in ordinary words can cost a cut line a
+    little more of its tail; that only ever removes. Returns (kept, dropped)."""
     k = len(text)
     while k > 0 and not (text[k - 1].isspace() or text[k - 1] in _CUT_KEEPS):
         k -= 1
+    while True:
+        for quote in "\"'":
+            if text.count(quote, 0, k) % 2:
+                k = text.rindex(quote, 0, k)
+                break
+        else:
+            break
     return text[:k], text[k:]
 
 
@@ -425,6 +446,21 @@ def main(argv: list[str], *, environ: Optional[dict] = None, clock=None,
         return 2
     first = version_line(env)
     say(first or "Worbus Server (no WORBUS_VERSION: a build from source)")
+    # Root first, before anything is made on disk (Q-147): lb-bot files albums into the
+    # music folder, and as uid 0 they would belong to root. The image sets no USER, so
+    # this is what a `docker run` with no `--user`, or a compose file that lost its
+    # `user:` line, gets. Root inside is not always root outside (rootless Docker, a
+    # user namespace), hence the switch, named in the refusal itself.
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        if _flag(env, "WORBUS_ALLOW_ROOT"):
+            say("running as root because WORBUS_ALLOW_ROOT is set")
+        else:
+            say("refusing to start: the server is running as root, so every album it files "
+                "would belong to root. Set the compose file's \"user:\" to your own uid and gid "
+                "(INSTALL.md, step 3), or set WORBUS_ALLOW_ROOT=true if root in this container "
+                "is not root on your machine.")
+            return 1
     root = Path(str(env.get("WORBUS_DATA") or "").strip() or "/data")
     secret_file = root / "hub" / SECRET_NAME
     try:
