@@ -57,7 +57,7 @@ One tracker for every piece.
 
    The server also stops when it is started as root (a compose file without its `user:` line, or a plain
    `docker run` with no `--user`): every album it filed would belong to root. Put `user:` back with your own uid
-   and gid. If root inside the container is not root on your machine (rootless Docker, a user namespace), add
+   and gid (for `docker run`, pass `--user`). If root inside the container is not root on your machine (rootless Docker, a user namespace), add
    `WORBUS_ALLOW_ROOT=true` to `.env` instead.
 
 The server listens on port **4790** for the apps, and on **8899** for lb-bot's own page (settings, placement and

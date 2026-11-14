@@ -964,7 +964,8 @@ def t_stop_request_takes_no_lock() -> list[str]:
 ROOT_REFUSAL = (
     '[worbus] refusing to start: the server is running as root, so every album it files would '
     'belong to root. Set the compose file\'s "user:" to your own uid and gid (INSTALL.md, step 3), '
-    'or set WORBUS_ALLOW_ROOT=true if root in this container is not root on your machine.')
+    'or pass --user to docker run, or set WORBUS_ALLOW_ROOT=true if root in this container is not '
+    'root on your machine.')
 ROOT_ALLOWED = "[worbus] running as root because WORBUS_ALLOW_ROOT is set"
 
 
@@ -1018,6 +1019,9 @@ def t_root_refused() -> list[str]:
 
 def t_root_allowed_by_switch() -> list[str]:
     f: list[str] = []
+    example = (SERVER_DIR / ".env.example").read_text()
+    if "# WORBUS_ALLOW_ROOT=true" not in example:
+        f.append(".env.example does not list WORBUS_ALLOW_ROOT with the other optional settings")
     for label, value in (("true", "true"), ("quoted by an env file", '"true"'), ("TRUE", "TRUE")):
         rc, lines, _made, started = _run_as_uid(0, WORBUS_ALLOW_ROOT=value)
         if rc is not None or not started:
@@ -1066,6 +1070,72 @@ def t_cut_never_keeps_part_of_a_quoted_secret() -> list[str]:
     return f
 
 
+def _secret_spans(text: str, redacted: str, mark: str) -> list[tuple[int, int]]:
+    """Where `redacted` has `mark`, what `text` had: the spans the redactor removes."""
+    spans, pos = [], 0
+    parts = redacted.split(mark)
+    for n, part in enumerate(parts):
+        at = text.index(part, pos) if part else pos
+        if n:
+            spans.append((pos, at if part or n < len(parts) - 1 else len(text)))
+        pos = at + len(part)
+    if len(parts) > 1 and not parts[-1]:
+        spans[-1] = (spans[-1][0], len(text))
+    return [(b, e) for b, e in spans if e > b]
+
+
+def t_cut_keeps_nothing_the_redactor_would_remove() -> list[str]:
+    """A line cut ANYWHERE must not show the start of something the redactor removes from the
+    whole line (review of 2026-11-14: an escaped quote, an earlier `\\"` flipping the count, an
+    apostrophe before a quoted value and a URL's user:password each kept the value's first
+    words). Run over every shared redaction vector and over multi-word shapes of the same
+    fields, at every cut position."""
+    f: list[str] = []
+    import json as _json
+    from worbus_redact import redact
+    vectors = _json.loads((SERVER_DIR / "tools" / "redaction-vectors.json").read_text())
+    mark = vectors["mark"]
+    lines = [c["input"] for c in vectors["cases"]] + [
+        'ok {"password":"hunter\\"two, and more"} tail',
+        '{"title":"Blue Monday 12\\"","password":"hunter two, and more"} tail',
+        "Couldn't connect: {'password': 'hunter two, and more'} tail",
+        "GET https://bob:pa ss@host/rest/ping tail",
+        'frame {\\"t\\":\\"hello\\", \\"token\\" : \\"tok nine, and more\\"} tail',
+        'body="{\\"user\\":\\"bob\\",\\"password\\":\\"hunter two\\"}" tail',
+        "password='hunter two and more' tail",
+    ]
+    for line in lines:
+        spans = _secret_spans(line, redact(line), mark)
+        if not spans and ("hunter" in line or "pa ss" in line or "tok nine" in line):
+            # A shape the redactor itself does not remove whole: the cut must still drop the
+            # value from its opening quote, or from the URL's scheme.
+            # (Only for a cut INSIDE the value: once its closing quote or the `@` is in the
+            # kept text the cut has nothing open to see; that the redactor passes such a
+            # whole line is its own gap, BACKLOG B-426.)
+            for word, end in (("hunter", "more"), ("pa ss", "@"), ("tok nine", "more")):
+                if word in line:
+                    spans = [(line.index(word), line.index(end, line.index(word)) + len(end))]
+            inside_only = True
+        else:
+            inside_only = False
+        for b, e in spans:
+            for i in range(b + 3, (e if inside_only else len(line))):
+                kept, dropped = wl._trim_cut(line[:i])
+                if kept + dropped != line[:i]:
+                    f.append(f"{line[:40]!r} cut at {i}: kept + dropped is not the line")
+                    break
+                probe = line[b:b + 3]
+                outside = line[:b] + line[e:]
+                if probe in outside:
+                    break                       # not distinctive in this line: cannot judge
+                shown = redact(kept)
+                if probe in shown:
+                    f.append(f"{line[:48]!r} cut at {i}: {probe!r}, the start of what the "
+                             f"redactor removes, is shown: {shown[-60:]!r}")
+                    break
+    return f
+
+
 TESTS = (
     ("fills_both_halves_from_three", t_fills_both_halves_from_three),
     ("env_wins_where_set", t_env_wins_where_set),
@@ -1087,6 +1157,7 @@ TESTS = (
     ("root_refused", t_root_refused),
     ("root_allowed_by_switch", t_root_allowed_by_switch),
     ("cut_never_keeps_part_of_a_quoted_secret", t_cut_never_keeps_part_of_a_quoted_secret),
+    ("cut_keeps_nothing_the_redactor_would_remove", t_cut_keeps_nothing_the_redactor_would_remove),
 )
 
 

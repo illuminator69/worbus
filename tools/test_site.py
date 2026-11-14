@@ -228,8 +228,12 @@ def pages_workflow() -> list[str]:
             problems.append(f"permissions are {perms}")
         uses = [st["uses"] for job in doc["jobs"].values() for st in job["steps"] if "uses" in st]
         for u in uses:
-            if not re.fullmatch(r"actions/[\w-]+@v\d+", u):
-                problems.append(f"{u!r} is not pinned by major version")
+            if not re.fullmatch(r"actions/[\w-]+@[0-9a-f]{40}", u):
+                problems.append(f"{u!r} is not pinned to a commit id (Q-147: a tag can be moved)")
+        text = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
+        for line in text.splitlines():
+            if re.search(r"uses:\s*\S+@[0-9a-f]{40}", line) and not re.search(r"#\s*v\d+\s*$", line):
+                problems.append(f"a pinned step does not name its tag in a comment: {line.strip()!r}")
         want = ["actions/checkout", "actions/configure-pages", "actions/upload-pages-artifact", "actions/deploy-pages"]
         for w in want:
             if not any(u.startswith(w + "@") for u in uses):

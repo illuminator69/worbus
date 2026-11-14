@@ -397,24 +397,72 @@ class Supervisor:
                 child.reader.join(2)
 
 
+def _open_quote(text: str, k: int) -> int:
+    """Where the quoted string still open at `text[:k]` began, or -1. Three kinds: a
+    double-quoted string (a backslash escapes inside it), a single-quoted one (a `'` opens
+    only after something that is not a letter or digit, so an apostrophe in a word does
+    not), and JSON carried as text, where every quote is written `\\"`."""
+    state, open_at, i = "", -1, 0
+    while i < k:
+        c = text[i]
+        if c == "\\" and i + 1 < k:
+            if text[i + 1] == '"' and state == "":
+                state, open_at = "e", i
+            elif text[i + 1] == '"' and state == "e":
+                state, open_at = "", -1
+            i += 2 if (state or text[i + 1] == '"') else 1
+            continue
+        if c == '"':
+            if state == "":
+                state, open_at = '"', i
+            elif state in ('"', "e"):
+                state, open_at = "", -1
+        elif c == "'":
+            if state == "" and (i == 0 or not text[i - 1].isalnum()):
+                state, open_at = "'", i
+            elif state == "'":
+                state, open_at = "", -1
+        i += 1
+    return open_at if state else -1
+
+
+_AUTHORITY_WINDOW = 2048
+
+
+def _open_authority(text: str, k: int) -> int:
+    """Where a URL began whose `user:password@` may still be unfinished at `text[:k]`:
+    the last `://` in the final 2 KB with no `/`, `@`, `?` or `#` after it. -1 otherwise."""
+    j = text.rfind("://", max(0, k - _AUTHORITY_WINDOW), k)
+    if j < 0 or any(c in "/@?#" for c in text[j + 3:k]):
+        return -1
+    while j > 0 and not (text[j - 1].isspace() or text[j - 1] in "\"'<([="):
+        j -= 1
+    return j
+
+
 def _trim_cut(text: str) -> tuple[str, str]:
     """A line cut at the cap may end inside a credential (`https://bob:hun`,
-    `"password":"hun`), which no rule then recognises: drop that last unfinished
-    piece, back to a space or one of `"',;&`. A quoted value may itself hold one of
-    those (`"password":"hunter two, and mo`), and stopping there would keep its first
-    words (Q-146): so while a quote is left open in what is kept, everything from that
-    quote on is dropped too. An apostrophe in ordinary words can cost a cut line a
-    little more of its tail; that only ever removes. Returns (kept, dropped)."""
+    `"password":"hun`), which no rule then recognises. What is kept therefore ends
+    where nothing is left open (Q-146, and the review of 2026-11-14):
+
+    1. the last unfinished piece goes, back to a space or one of `"',;&`;
+    2. a quoted string still open goes from its opening quote, because a value may
+       itself hold a space or a comma (`"password":"hunter two, and mo`), an escaped
+       quote, or follow an earlier one;
+    3. a URL whose `user:password@` may be unfinished goes from its scheme.
+
+    Each step only removes, so a cut line can lose a little harmless text (a plain
+    host name followed by words, within 2 KB of the cut). Returns (kept, dropped)."""
     k = len(text)
     while k > 0 and not (text[k - 1].isspace() or text[k - 1] in _CUT_KEEPS):
         k -= 1
     while True:
-        for quote in "\"'":
-            if text.count(quote, 0, k) % 2:
-                k = text.rindex(quote, 0, k)
-                break
-        else:
+        at = _open_quote(text, k)
+        if at < 0:
+            at = _open_authority(text, k)
+        if at < 0 or at >= k:
             break
+        k = at
     return text[:k], text[k:]
 
 
@@ -458,8 +506,8 @@ def main(argv: list[str], *, environ: Optional[dict] = None, clock=None,
         else:
             say("refusing to start: the server is running as root, so every album it files "
                 "would belong to root. Set the compose file's \"user:\" to your own uid and gid "
-                "(INSTALL.md, step 3), or set WORBUS_ALLOW_ROOT=true if root in this container "
-                "is not root on your machine.")
+                "(INSTALL.md, step 3), or pass --user to docker run, or set WORBUS_ALLOW_ROOT=true "
+                "if root in this container is not root on your machine.")
             return 1
     root = Path(str(env.get("WORBUS_DATA") or "").strip() or "/data")
     secret_file = root / "hub" / SECRET_NAME
