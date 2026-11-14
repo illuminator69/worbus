@@ -1111,7 +1111,7 @@ def t_cut_keeps_nothing_the_redactor_would_remove() -> list[str]:
             # value from its opening quote, or from the URL's scheme.
             # (Only for a cut INSIDE the value: once its closing quote or the `@` is in the
             # kept text the cut has nothing open to see; that the redactor passes such a
-            # whole line is its own gap, BACKLOG B-426.)
+            # whole line is its own gap, BACKLOG B-438.)
             for word, end in (("hunter", "more"), ("pa ss", "@"), ("tok nine", "more")):
                 if word in line:
                     spans = [(line.index(word), line.index(end, line.index(word)) + len(end))]
