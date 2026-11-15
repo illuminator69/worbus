@@ -1590,8 +1590,8 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `POST /lb/listening/sync` | same | — (any body is dropped) | — |
 | `GET /lb/attention` | `GET /api/attention` | — | 20 s (fast pool; cleared by a settling `fill` push and by `/lb/notify`, §15.6) |
 | `GET /lb/activity` | `GET /api/activity` | — | 20 s (fast pool; cleared like `/lb/attention`, §15.6) |
-| `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs` | **never** (§16.9) |
-| `GET /lb/clip/audio` | `GET /api/clip/audio` | `id` | **never**; the body is audio bytes, not JSON (§16.9) |
+| `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs` | **never** (§19) |
+| `GET /lb/clip/audio` | `GET /api/clip/audio` | `id` | **never**; the body is audio bytes, not JSON (§19) |
 
 The hub injects `Authorization: Bearer <HUB_TOKEN>` on every upstream call (above);
 nothing else, and never the client's own headers. The routes that start, need or
@@ -3140,56 +3140,6 @@ The sidecar takes `PREVIEW_SECRET` (the same value; it refuses to start without
 one, since an unsigned `/stream` is an open media relay pointed at a third-party
 extractor) plus its own tuning — see `preview/.env.example`.
 
-### 16.9 Clips (`/lb/clip`, `/lb/clip/audio`)
-
-A 30-second clip of a track the library lacks, for the app to play on a row it has
-no file for. lb-bot finds the track on Deezer by whole-name equality (a wrong clip
-is worse than none, so there is no fuzzy match) and fetches the clip from Deezer's
-clip host; the hub proxies two routes to it. Both are open to any signed-in user,
-as `/lb/deezer/chart` is, and neither is cached by the hub (lb-bot remembers a
-find itself and knows when Deezer was down; the audio is half a megabyte, and the
-hub's cache is bounded by entries, not bytes).
-
-**`GET /lb/clip?artist=&title=&album=&durationMs=`** (the only params the hub
-forwards; `album` and `durationMs` are optional, a `durationMs` that is not a
-whole number is ignored by lb-bot)
-
-| Answer | Body |
-|---|---|
-| 200 | `{"found": true, "id": "dz:138539981", "title": "Karma Police", "artist": "Radiohead", "album": "OK Computer", "seconds": 30, "mime": "audio/mpeg", "source": "Deezer"}` — `title`, `artist` and `album` are Deezer's spellings of what was matched |
-| 200 | `{"found": false}` — Deezer answered and nothing passed |
-| 400 | `{"error": "artist and title are required"}` |
-| 502 | `{"error": "Deezer did not answer"}` — an outage or lb-bot's deadline; never cached |
-
-**`GET /lb/clip/audio?id=dz:<digits>`** (the only param; the route takes an id,
-never an address)
-
-| Answer | Body |
-|---|---|
-| 200 | the clip's bytes, `Content-Type: audio/mpeg`, passed through unchanged |
-| 404 | `{"error": "no clip"}` — a malformed id, a track Deezer no longer has a clip for, or a clip answer that failed a check |
-| 502 | `{"error": "Deezer did not answer"}` |
-
-The hub's usual rules for an lb-bot failure apply (`LB_SCREEN_ERROR_KEYS`): a
-non-200 answer keeps `error`/`code`/`down`/`busy` only, and a 500 reaches the app
-as `{"error": "lb-bot answered 500"}`, never lb-bot's text.
-
-- **A clip is not an `ext:` track and never enters a queue.** No id from these
-  routes is an `ext:` id (§16.2 stays the only place they are minted), and the
-  `dz:` id is meaningful to lb-bot's audio route alone. An app plays the bytes
-  once, on the row that asked, and drops them.
-- **§16.1 stands: the hub does not stream.** A clip is inside that decision, not
-  an exception to it: the whole body is about 480 KB, far under
-  `PROXY_MAX_RESPONSE` (4 MB), so `HttpProxy` reads it as one buffer and answers
-  it in one piece, as it does any other route. A body over the cap is the hub's
-  own 502, not a truncated 200.
-- **The hub announces these routes whether or not its lb-bot has them.**
-  `advertised_routes()` lists what the hub can proxy, not what lb-bot answers; a
-  new hub in front of an older lb-bot lists `GET /lb/clip` and lb-bot answers 404.
-  An app must therefore read a 404 on `/lb/clip` as "no clips on this server", not
-  as an error, and `GET /lb/clip/audio`'s 404 `{"error": "no clip"}` as "this clip
-  is gone".
-
 ---
 
 ## 17. "Mixed for You" — the hub stores recipes, the clients regenerate
@@ -3816,3 +3766,60 @@ Both persist with the station and are echoed by `start`, `next` and the `station
 `moodFilter`, null when unset). A mood whose list cannot be had during a batch (after a hub
 restart with AudioMuse down) makes the batch `partial` and empty: never unfiltered, never the
 seed's neighbours instead. A client that sends neither key gets exactly the station it got before.
+
+---
+
+## 19. Clips (`/lb/clip`, `/lb/clip/audio`)
+
+A 30-second clip of a track the library lacks, for an app to play on a row it has no
+file for. lb-bot finds the track on Deezer by whole-name equality (a wrong clip is
+worse than none, so there is no fuzzy match) and fetches the clip from Deezer's clip
+host; the hub proxies two routes to it. Both are open to any signed-in user, as
+`/lb/deezer/chart` is, and neither is cached by the hub: lb-bot already keeps a find
+(and knows an outage from a miss), so a hub copy would only add staleness, and the
+audio is half a megabyte in a cache bounded by entries, not bytes.
+
+**`GET /lb/clip?artist=&title=&album=&durationMs=`** (the only params the hub
+forwards; `album` and `durationMs` are optional, a `durationMs` that is not a whole
+number is ignored by lb-bot)
+
+| Answer | Body |
+|---|---|
+| 200 | `{"found": true, "id": "dz:138539981", "title": "Karma Police", "artist": "Radiohead", "album": "OK Computer", "seconds": 30, "mime": "audio/mpeg", "source": "Deezer"}`: `title`, `artist` and `album` are Deezer's spellings of what was matched |
+| 200 | `{"found": false}`: Deezer answered and nothing passed |
+| 400 | `{"error": "artist and title are required"}` |
+| 502 | `{"error": "Deezer did not answer"}`: an outage or lb-bot's deadline; never cached |
+
+**`GET /lb/clip/audio?id=dz:<digits>`** (the only param; the route takes an id,
+never an address)
+
+| Answer | Body |
+|---|---|
+| 200 | the clip's bytes, `Content-Type: audio/mpeg`, passed through unchanged |
+| 404 | `{"error": "no clip"}`: a malformed id, a track Deezer no longer has a clip for, or a clip answer that failed a check |
+| 502 | `{"error": "Deezer did not answer"}` |
+
+**What the hub does to a failure.** The two routes use the hub's usual screen-read
+rule for an lb-bot failure (`LB_SCREEN_ERROR_KEYS`, §15). A non-200 answer keeps
+only `error` (cut at 200 characters), `code`, `down` and `busy`. A body that is not a
+JSON object with a string `error` or `code` (a text or HTML error page, a traceback)
+becomes `{"error": "lb-bot answered <status>"}`. **A JSON `{"error": "..."}` body
+passes through**, whatever its status: the hub does not rewrite lb-bot's own error
+text. The hub is therefore not a second lock on what an error says; keeping the clip
+address (and anything else private) out of every error text and exception message
+that reaches these routes is lb-bot's job alone.
+
+- **A clip is not an `ext:` track and never enters a queue.** No id from these
+  routes is an `ext:` id (§16.2 stays the only place they are minted), and the `dz:`
+  id means something to lb-bot's audio route alone. An app plays the bytes on this
+  device only; they never enter the queue or the cast path.
+- **§16.1 stands: the hub does not stream.** A clip is inside that decision, not an
+  exception to it: the whole body is about 480 KB, far under `PROXY_MAX_RESPONSE`
+  (4 MB), so `HttpProxy` reads it as one buffer and answers it in one piece, as it
+  does any other route. A body over the cap is the hub's own 502 and no audio, never
+  a truncated 200.
+- **The hub announces these routes whether or not its lb-bot has them.**
+  `advertised_routes()` lists what the hub can proxy, not what lb-bot answers; a new
+  hub in front of an older lb-bot lists `GET /lb/clip` and lb-bot answers 404. An app
+  must therefore read a 404 on `/lb/clip` as "no clips on this server", not as an
+  error, and `GET /lb/clip/audio`'s 404 `{"error": "no clip"}` as "this clip is gone".

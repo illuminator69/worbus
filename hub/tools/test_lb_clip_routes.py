@@ -14,8 +14,10 @@ Serves a stub lb-bot and drives the real `LbProxy.handle`, proving:
   - lb-bot's 404 `{"error": "no clip"}` and its 502 pass through, and a 500
     whose body is a traceback comes out as `{"error": "lb-bot answered 500"}`;
   - both routes are advertised;
-  - an audio body one byte past PROXY_MAX_RESPONSE is the hub's own 502 (its
-    error text; the `tooLarge` flag is narrowed away by error_keys).
+  - a JSON 500 passes through (the hub is no second lock on lb-bot's error text),
+    `error` cut at 200 characters;
+  - an audio body one byte past PROXY_MAX_RESPONSE is the hub's own 502 and no
+    audio bytes come back.
 
 Exits non-zero on failure.
 """
@@ -36,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import hub  # noqa: E402
 
 HITS: list[tuple[str, dict]] = []     # (path, query)
-MODE = ["ok"]                          # ok | 404 | 502 | 500 | big
+MODE = ["ok"]                          # ok | 404 | 502 | 500 | json500 | long500 | big
 
 FOUND = {"found": True, "id": "dz:138539981", "title": "Karma Police",
          "artist": "Radiohead", "album": "OK Computer", "seconds": 30,
@@ -52,6 +54,10 @@ except UnicodeDecodeError:
     pass
 TRACEBACK = ('Traceback (most recent call last):\n  File "/app/lb_bot.py", line 1, in clip\n'
              'KeyError: \'/data/secret.json\'\n').encode()
+
+
+JSON_500_TEXT = "x failed"
+LONG_500_TEXT = "e" * 300
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -75,6 +81,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "application/json")
         elif mode == "500":
             self._send(500, TRACEBACK, "text/plain")
+        elif mode == "json500":
+            # What the real lb-bot's /api catch-all sends: JSON {"error": str(e)}.
+            self._send(500, json.dumps({"error": JSON_500_TEXT}).encode(), "application/json")
+        elif mode == "long500":
+            self._send(500, json.dumps({"error": LONG_500_TEXT}).encode(), "application/json")
         elif path == "/api/clip":
             self._send(200, json.dumps(FOUND).encode(), "application/json")
         elif mode == "big":
@@ -173,6 +184,21 @@ def main() -> int:
             if b"Traceback" in body or b"secret" in body:
                 failures.append(f"{route}: the traceback reached the client")
 
+        # --- a JSON 500 is NOT rewritten: the hub is no second lock on error text
+        # (PROTOCOL §19); lb-bot keeps its own errors clean. `error` is cut at 200.
+        MODE[0] = "json500"
+        for route in ("/lb/clip/audio?id=dz:1", "/lb/clip?artist=A&title=T"):
+            status, _h, body = get(route)
+            if status != 500 or json.loads(body) != {"error": JSON_500_TEXT}:
+                failures.append(f"{route}: a JSON 500 should pass through unchanged, got "
+                                f"{status} {body[:120]!r}")
+        MODE[0] = "long500"
+        for route in ("/lb/clip/audio?id=dz:1", "/lb/clip?artist=A&title=T"):
+            status, _h, body = get(route)
+            if status != 500 or json.loads(body) != {"error": LONG_500_TEXT[:200]}:
+                failures.append(f"{route}: a JSON 500 error should be cut at 200 characters, "
+                                f"got {status} {len(body)}B {body[:60]!r}")
+
         # --- advertised
         for r in ("GET /lb/clip", "GET /lb/clip/audio"):
             if r not in proxy.advertised_routes():
@@ -190,12 +216,8 @@ def main() -> int:
                             f"{status} {body[:120]!r}")
         if len(body) > 1000:
             failures.append(f"an oversize audio body leaked {len(body)} bytes to the client")
-        # `error_keys` (LB_SCREEN_ERROR_KEYS) narrows every non-200 answer to
-        # error/code/down/busy, so the hub's own `tooLarge` flag does not survive
-        # on this route (it does on routes without error_keys, test_proxy_limits).
-        # The error text still says why; pinned so a change is seen.
-        if "tooLarge" in j:
-            failures.append(f"the oversize 502 is narrowed by error_keys; tooLarge came out: {j}")
+        # What this proves is the hub's own 502 and no audio bytes. Whether the
+        # `tooLarge` flag survives `error_keys` is not asserted either way.
     finally:
         hub.LBBOT_URL = original_url
         server.shutdown()

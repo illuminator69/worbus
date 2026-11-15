@@ -1952,10 +1952,9 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     },
     ("GET", "/lb/clip"): {
         # Clips, stage A (design §3): is there a 30-second clip of this track, and
-        # which one. Not cached: lb-bot remembers a find itself (and knows when
-        # Deezer was down, which a hub copy of a 200 `found: false` could not tell
-        # apart from "Deezer has nothing"), and the answer carries a clip id that
-        # is only worth what lb-bot's own memory of it is.
+        # which one. Not cached: lb-bot already keeps a find (a day; a miss an
+        # hour) and knows an outage from a miss, so a hub copy adds only
+        # staleness. Documented in PROTOCOL §19.
         "method": "GET", "path": "/api/clip",
         "params": ("artist", "title", "album", "durationMs"), "cache": False,
         "error_keys": LB_SCREEN_ERROR_KEYS,

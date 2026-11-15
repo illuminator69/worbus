@@ -190,7 +190,7 @@ With `LBBOT_URL` set, the same port proxies a whitelist of lb-bot's routes:
 the artist discography read and scan, album editions/tracklist/sources, the
 download and its progress poll, the per-album gap actions (`/lb/gap` +
 `auto`/`fetch`/`cancel`/`rescan`), the index mirror, the overrides, the
-listening mirror, and the read-only Needs attention and Source history
+listening mirror, Deezer clips, and the read-only Needs attention and Source history
 (`/lb/attention`, `/lb/activity`). Routes and rationale: `../PROTOCOL.md` §15.
 
 **This whitelist is what a device can reach.** lb-bot exposes delete-file, trash
