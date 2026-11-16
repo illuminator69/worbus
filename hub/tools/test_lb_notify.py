@@ -14,6 +14,13 @@ Two things are checked, both about how fast a landed album reaches the clients:
    rebuilt field by field and bounded, so a client can fetch the one album
    instead of re-syncing its whole library.
 
+3. **`wishlistChanged` names nothing** (non-admin asks, plan 2026-11-15 H2): lb-bot's
+   `{"event": "wishlistChanged"}` after an ask, a decision or a withdrawal reaches
+   every user's space (a non-admin's included) as exactly
+   `{"t": "library", "event": "wishlistChanged"}`, after the cached wishlist and
+   attention answers of every class are dropped. A pin: it passed on the code it
+   was written against; dropping `event` from the copied keys turns it red.
+
 No sockets: the protocol, headers and hub are stubbed. Exits non-zero on failure.
 """
 from __future__ import annotations
@@ -149,6 +156,62 @@ async def run() -> list[str]:
         hub._proxy_upstream_blocking = original
         type(hub.LB).upstream = original_upstream
 
+    failures += await wishlist_changed()
+    return failures
+
+
+class RecSpace:
+    """One user's space as `Hub._broadcast_all` sees it: records each frame, and
+    whether the wishlist was still cached when it arrived."""
+
+    def __init__(self) -> None:
+        self.frames: list[tuple[dict, bool]] = []
+
+    async def _broadcast(self, obj: dict) -> None:
+        cached = any(json.loads(k)[0] == ["GET", "/lb/wishlist"] for k in hub.LB._cache)
+        self.frames.append((dict(obj), cached))
+
+
+class SpacesHub:
+    """The real Hub's routing of a library frame (`_broadcast` -> `_broadcast_all`
+    -> every space), over two recorded spaces: the owner's (an admin) and bob's
+    (not)."""
+    _broadcast = hub.Hub._broadcast
+    _broadcast_all = hub.Hub._broadcast_all
+
+    def __init__(self) -> None:
+        self.spaces = {"owner": RecSpace(), "bob": RecSpace()}
+
+
+async def wishlist_changed() -> list[str]:
+    failures: list[str] = []
+    fake = SpacesHub()
+    hub.HUB_INSTANCE = fake
+    wish, att = ("GET", "/lb/wishlist"), ("GET", "/lb/attention")
+    hub.LB._cache.clear()
+    keys = []
+    for route, path in ((wish, "/api/wishlist"), (att, "/api/attention")):
+        for cls in ([True, True], [True, False], [False, False]):
+            k = json.dumps([route, path, [], None, cls], sort_keys=True, default=str)
+            hub.LB._cache_put(k, 200, b"{}", "application/json")
+            keys.append(k)
+    gen_before = dict(hub.LB._cache_gen)
+
+    status, _headers, _body = await notify({"event": "wishlistChanged"})
+    if status != 200:
+        failures.append(f"wishlistChanged: notify answered {status}")
+    left = [k for k in keys if hub.LB._cache_get(k) is not None]
+    if left:
+        failures.append(f"wishlistChanged left {len(left)} cached wishlist/attention answer(s)")
+    for r in (wish, att):
+        if hub.LB._cache_gen.get(r, 0) == gen_before.get(r, 0):
+            failures.append(f"wishlistChanged did not bump {r[1]}'s generation")
+    for who, sp in fake.spaces.items():
+        if [f for f, _c in sp.frames] != [{"t": "library", "event": "wishlistChanged"}]:
+            failures.append(f"wishlistChanged reached {who}'s space as {sp.frames}")
+        elif sp.frames[0][1]:
+            failures.append(f"{who}'s space heard wishlistChanged before the wishlist "
+                            "cache was dropped")
     return failures
 
 
@@ -158,7 +221,8 @@ def main() -> int:
         print(f"FAIL - {f}")
     if failures:
         return 1
-    print("PASS - lb notify: cache purged before broadcast/in-flight not re-cached/frame bounded/legacy shape")
+    print("PASS - lb notify: cache purged before broadcast/in-flight not re-cached/frame bounded/legacy shape/"
+          "wishlistChanged-names-nothing-every-space-after-flush")
     return 0
 
 
