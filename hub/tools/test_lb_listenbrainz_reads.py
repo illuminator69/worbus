@@ -9,11 +9,11 @@ Serves a stub lb-bot and drives the real `LbProxy.handle` (and the real inbound
   - each route reaches its upstream path with exactly its listed names — an
     unlisted `user=` (or anything else) is dropped, every listed name survives;
   - each answer is cached: two reads, one upstream call;
-  - `/lb/notify` flushes the chart and the playlists route and NOT the popularity
-    route (a landed album changes who owns what; it changes no ListenBrainz play
-    count);
-  - the memberships behind that: the chart is in LB_LIBRARY_ROUTES, the
-    playlists route in LB_ATTENTION_ROUTES, popularity in neither;
+  - `/lb/notify` flushes all three (B-498: an artist scan or a landing changes what
+    the popularity route's "Popular" can claim, so an hour-old copy served the old
+    labels after the artist's scan);
+  - the memberships behind that: the chart and popularity are in LB_LIBRARY_ROUTES,
+    the playlists route in LB_ATTENTION_ROUTES;
   - a 502 carrying `code` passes through cut to the screen error keys;
   - a 200 `known: false` (an artist ListenBrainz does not know) is a plain
     answer, cached like any other;
@@ -192,7 +192,7 @@ def main() -> int:
         if hits_for("/api/artist/popularity") != 1:
             failures.append("a known:false popularity answer should be cached like any other")
 
-        # --- /lb/notify flushes the chart and the playlists, not popularity -----
+        # --- /lb/notify flushes the chart, the playlists and popularity (B-498) --
         proxy._cache.clear()
         HITS.clear()
         urls = {"popularity": "/lb/artist/popularity?mbid=a1b2",
@@ -211,16 +211,17 @@ def main() -> int:
             failures.append(f"/lb/notify must flush the chart: {before} -> {after}")
         if after["playlists"] != before["playlists"] + 1:
             failures.append(f"/lb/notify must flush the playlists route: {before} -> {after}")
-        if after["popularity"] != before["popularity"]:
-            failures.append(f"/lb/notify must NOT flush popularity: {before} -> {after}")
+        if after["popularity"] != before["popularity"] + 1:
+            failures.append(f"/lb/notify must flush popularity (B-498): {before} -> {after}")
 
         # --- the sets behind that ------------------------------------------------
         if ROUTES["chart"][0] not in hub.LB_LIBRARY_ROUTES:
             failures.append("the chart carries ownership: it belongs in LB_LIBRARY_ROUTES")
         if ROUTES["playlists"][0] not in hub.LB_ATTENTION_ROUTES:
             failures.append("the playlists route belongs in LB_ATTENTION_ROUTES")
-        if ROUTES["popularity"][0] in hub.LB_LIBRARY_ROUTES | hub.LB_ATTENTION_ROUTES:
-            failures.append("popularity carries no ownership: it must be in neither set")
+        if ROUTES["popularity"][0] not in hub.LB_LIBRARY_ROUTES:
+            failures.append("popularity's labels depend on the index: it belongs in "
+                            "LB_LIBRARY_ROUTES (B-498)")
 
         # --- the spec's ttl, pool and error keys --------------------------------
         want_ttl = {"popularity": 3600, "chart": 600, "playlists": 60}
@@ -357,8 +358,9 @@ def main() -> int:
         for f in failures:
             print(f"FAIL - {f}")
         return 1
-    print("PASS - lb listenbrainz reads: param-allowlist/cached/notify-flushes-chart-and-"
-          "playlists-not-popularity/known-false-kept/502-code-passes/not-ready-uncached/no-class-leak/timeout-pool/advertised")
+    print("PASS - lb listenbrainz reads: param-allowlist/cached/notify-flushes-all-three"
+          "/known-false-kept/502-code-passes/not-ready-uncached/no-class-leak"
+          "/timeout-pool/advertised")
     return 0
 
 

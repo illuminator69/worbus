@@ -1590,7 +1590,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `POST /lb/listening/sync` | same | — (any body is dropped) | — |
 | `GET /lb/attention` | `GET /api/attention` | — | 20 s (fast pool; cleared by a settling `fill` push and by `/lb/notify`, §15.6) |
 | `GET /lb/activity` | `GET /api/activity` | — | 20 s (fast pool; cleared like `/lb/attention`, §15.6) |
-| `GET /lb/artist/popularity` | `GET /api/artist/popularity` | `mbid` | 1 h (not cleared by `/lb/notify`: no ownership in the rows; §15.8) |
+| `GET /lb/artist/popularity` | `GET /api/artist/popularity` | `mbid` | 1 h (cleared by `/lb/notify`: lb-bot's `popular` mark depends on what the index holds; §15.8) |
 | `GET /lb/charts/listenbrainz` | `GET /api/charts/listenbrainz` | `range`, `limit` | 10 min; an answer with `ready: false` is never kept (cleared by `/lb/notify`; 45 s timeout; §15.8) |
 | `GET /lb/playlists/missing` | `GET /api/playlists/missing` | — | 60 s (fast pool; cleared like `/lb/attention`: a settling `fill` push and `/lb/notify`; primary user only, §15.8) |
 | `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs` | **never** (§19) |
@@ -2959,7 +2959,7 @@ passes through; an lb-bot too old to read the caller makes the hub answer a non-
   most 500, one row per release group; `popular` is true for the three highest `plays` of type `Album` with no
   secondary type. An artist ListenBrainz does not know is `200` with `known: false` and `albums: []`, cached
   like any answer. A missing or malformed `mbid` is `400`; ListenBrainz down or too slow is `502
-  {error, code: "listenbrainz_unavailable"}`, never cached. Not cleared by `/lb/notify`: the rows carry no ownership.
+  {error, code: "listenbrainz_unavailable"}`, never cached. Cleared by `/lb/notify` (an artist's scan or a landing changes which of the top three the index can label).
 - **`GET /lb/charts/listenbrainz?range=week|month|year&limit=1..50`** (10 min, default `week` / `20`) ->
   `{ range, source: "ListenBrainz", albums: [{ rgid, title, artist, artistMbids, plays, coverUrl, releaseOwned,
   releaseAlbumId }], artists: [{ mbid, name, plays, owned, artistId }], ready, fetchedAt }`. Ownership is by

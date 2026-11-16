@@ -1711,10 +1711,11 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # the top three plain Albums. An artist ListenBrainz does not know answers
         # 200 `{"known": false, "albums": []}`, which is an answer like any other.
         #
-        # NOT in LB_LIBRARY_ROUTES: the rows carry release-group ids and play
-        # counts, no ownership, so a landed album falsifies nothing here, and the
-        # upstream body is large (a popular artist is ~1.3 MB at ListenBrainz) —
-        # an hour's cache is what keeps a discography page from asking again.
+        # In LB_LIBRARY_ROUTES (B-498): the rows carry no ownership, but lb-bot
+        # decides `popular` from what the index holds (a top album it does not
+        # know as a plain album is left unlabelled), so an artist's scan or a
+        # landing changes the answer, and an hour-old copy served the old labels
+        # after the scan. The hour is for the quiet case: it saves the hub-to-lb-bot hop.
         "method": "GET", "path": "/api/artist/popularity",
         "params": ("mbid",), "cache": True, "ttl": 3600,
         "error_keys": LB_SCREEN_ERROR_KEYS,
@@ -6563,6 +6564,7 @@ LB_LIBRARY_ROUTES = {
     ("GET", "/lb/deezer/chart"),
     ("GET", "/lb/deezer/editorial"),
     ("GET", "/lb/charts/listenbrainz"),
+    ("GET", "/lb/artist/popularity"),
     ("GET", "/lb/wishlist"),
     ("GET", "/lb/fresh-releases"),
     ("GET", "/lb/status"),
