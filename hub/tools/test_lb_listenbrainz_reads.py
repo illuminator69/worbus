@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.parse
 
 os.environ.setdefault("HUB_TOKEN", "test-token")
@@ -38,6 +39,8 @@ import hub  # noqa: E402
 
 HITS: list[tuple[str, str, dict]] = []   # (method, path, query)
 DOWN = [False]   # the popularity / chart stubs answer 502 listenbrainz_unavailable
+READY = [True]   # the chart stub's `ready`
+SLOW_PL = [0.0]  # seconds the playlists stub holds its answer
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -46,6 +49,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Worbus-Identity", "1")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -53,6 +57,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         q = dict(urllib.parse.parse_qsl(query))
         HITS.append(("GET", path, q))
+        primary = self.headers.get("X-Worbus-Primary") != "0"
         if path in ("/api/artist/popularity", "/api/charts/listenbrainz") and DOWN[0]:
             self._send(502, {"error": "ListenBrainz did not answer",
                              "code": "listenbrainz_unavailable",
@@ -66,10 +71,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  "known": True, "albums": []})
         elif path == "/api/charts/listenbrainz":
             self._send(200, {"range": q.get("range", "week"), "source": "ListenBrainz",
-                             "albums": [], "artists": [], "ready": True})
+                             "albums": [], "artists": [], "ready": READY[0]})
         elif path == "/api/playlists/missing":
-            self._send(200, {"albums": [], "looseTracks": 0, "scannedAt": None,
-                             "pendingRescan": 0})
+            time.sleep(SLOW_PL[0])
+            if not primary:
+                self._send(403, {"error": "primary user only", "code": "primary_only"})
+            else:
+                self._send(200, {"albums": [{"groupId": "g1", "album": "Primary Only"}],
+                                 "looseTracks": 0, "scannedAt": None, "pendingRescan": 0})
         else:
             self._send(404, {})
 
@@ -242,6 +251,98 @@ def main() -> int:
         finally:
             DOWN[0] = False
 
+        # --- a chart that is not ready is never cached ---------------------------
+        # lb-bot answers ListenBrainz's 204 as a 200 `ready: false`; caching that
+        # for ttl 600 would hide the finished chart for ten minutes.
+        proxy._cache.clear()
+        HITS.clear()
+        READY[0] = False
+        try:
+            _s, _h, b = get("/lb/charts/listenbrainz?range=year")
+            if json.loads(b).get("ready") is not False:
+                failures.append(f"the not-ready chart was altered: {b!r}")
+        finally:
+            READY[0] = True
+        _s, _h, b = get("/lb/charts/listenbrainz?range=year")
+        if hits_for("/api/charts/listenbrainz") != 2:
+            failures.append("a ready:false chart was cached: the next read must reach lb-bot "
+                            f"(got {hits_for('/api/charts/listenbrainz')} upstream calls)")
+        if json.loads(b).get("ready") is not True:
+            failures.append(f"the second chart read did not return the ready answer: {b!r}")
+        get("/lb/charts/listenbrainz?range=year")
+        if hits_for("/api/charts/listenbrainz") != 2:
+            failures.append("a ready:true chart should be cached after the not-ready one")
+
+        # --- the primary's cached playlists are never served to anyone else ------
+        primary = hub.Caller(user="owner", admin=True, primary=True)
+        guest = hub.Caller(user="guest", admin=False, primary=False)
+        pl = hub.LB_ROUTES[("GET", "/lb/playlists/missing")]
+
+        def call_as(caller):
+            async def go():
+                tok = hub._CALLER.set(caller)
+                try:
+                    return await hub.LB.call(("GET", "/lb/playlists/missing"), pl, [], None)
+                finally:
+                    hub._CALLER.reset(tok)
+            return asyncio.run(go())
+
+        was_identity = hub.LB.identity
+        hub.LB.identity = True
+        try:
+            proxy._cache.clear()
+            HITS.clear()
+            s_a, b_a, _ct = call_as(primary)
+            call_as(primary)
+            if s_a != 200 or b"Primary Only" not in b_a:
+                failures.append(f"the primary's playlists read failed: {s_a} {b_a!r}")
+            if hits_for("/api/playlists/missing") != 1:
+                failures.append("the primary's second read should be a cache hit")
+            s_g, b_g, _c = call_as(guest)
+            if hits_for("/api/playlists/missing") != 2:
+                failures.append("a non-primary read was served from the primary's cache")
+            if s_g != 403 or json.loads(b_g).get("code") != "primary_only" \
+                    or b"Primary Only" in b_g:
+                failures.append(f"a non-primary caller must get 403 primary_only: {s_g} {b_g!r}")
+            call_as(guest)
+            if hits_for("/api/playlists/missing") != 3:
+                failures.append("a 403 must not be cached")
+
+            # coalescing: a primary and a non-primary read in flight together each
+            # reach lb-bot (the single-flight key carries the caller's class).
+            proxy._cache.clear()
+            HITS.clear()
+            SLOW_PL[0] = 0.4
+
+            async def both():
+                async def one(c):
+                    tok = hub._CALLER.set(c)
+                    try:
+                        return await hub.LB.call(("GET", "/lb/playlists/missing"), pl, [], None)
+                    finally:
+                        hub._CALLER.reset(tok)
+                return await asyncio.gather(one(primary), one(guest))
+            try:
+                (sp, bp, _), (sg, bg, _) = asyncio.run(both())
+            finally:
+                SLOW_PL[0] = 0.0
+            if hits_for("/api/playlists/missing") != 2:
+                failures.append("concurrent primary and non-primary reads must not coalesce: "
+                                f"{hits_for('/api/playlists/missing')} upstream calls")
+            if sp != 200 or sg != 403 or b"Primary Only" in bg:
+                failures.append(f"coalescing leaked across classes: {sp} / {sg} {bg!r}")
+        finally:
+            hub.LB.identity = was_identity
+
+        # --- timeout and pool, as the siblings carry them -----------------------
+        if hub.LB_ROUTES[ROUTES["chart"][0]].get("timeout") != hub.PROXY_SLOW_TIMEOUT:
+            failures.append("the chart takes two ListenBrainz reads: timeout PROXY_SLOW_TIMEOUT")
+        if hub.LB_ROUTES[ROUTES["playlists"][0]].get("pool") != "fast":
+            failures.append("/lb/playlists/missing is a screen read: fast pool, like /lb/attention")
+        for name in ("popularity", "chart"):
+            if hub.LB_ROUTES[ROUTES[name][0]].get("pool", "default") != "default":
+                failures.append(f"{name} should stay on the default pool")
+
         # --- advertised ---------------------------------------------------------
         adv = original_proxy.advertised_routes()
         for want in ("GET /lb/artist/popularity", "GET /lb/charts/listenbrainz",
@@ -257,7 +358,7 @@ def main() -> int:
             print(f"FAIL - {f}")
         return 1
     print("PASS - lb listenbrainz reads: param-allowlist/cached/notify-flushes-chart-and-"
-          "playlists-not-popularity/known-false-kept/502-code-passes/advertised")
+          "playlists-not-popularity/known-false-kept/502-code-passes/not-ready-uncached/no-class-leak/timeout-pool/advertised")
     return 0
 
 

@@ -1731,6 +1731,10 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # with the default week (an unlisted parameter is dropped silently).
         "method": "GET", "path": "/api/charts/listenbrainz",
         "params": ("range", "limit"), "cache": True, "ttl": 600,
+        # Two ListenBrainz reads (albums, artists) of up to 10 s each at lb-bot:
+        # the Deezer chart's timeout, not the 20 s default.
+        "timeout": PROXY_SLOW_TIMEOUT,
+        # Not kept while `ready` is false: LbProxy._cache_ttl.
         "error_keys": LB_SCREEN_ERROR_KEYS,
     },
     ("GET", "/lb/playlists/missing"): {
@@ -2053,6 +2057,7 @@ PREVIEW_ROUTES: dict[tuple[str, str], dict] = {
 for _fast in (("GET", "/lb/album/status"), ("GET", "/lb/fills"), ("GET", "/lb/gap"),
               ("GET", "/lb/listening/status"), ("GET", "/lb/artist/merge"),
               ("GET", "/lb/attention"), ("GET", "/lb/activity"),
+              ("GET", "/lb/playlists/missing"),
               ("POST", "/lb/album/cancel"), ("POST", "/lb/gap/cancel")):
     LB_ROUTES[_fast]["pool"] = "fast"
 # The index mirror's pulls take their own one-slot pool (PROXY_SYNC_INFLIGHT).
@@ -3309,6 +3314,17 @@ class LbProxy(HttpProxy):
         The substring test comes first so an ordinary discography is not parsed
         twice."""
         ttl = super()._cache_ttl(route, spec, data)
+        if ttl is not None and route == ("GET", "/lb/charts/listenbrainz") \
+                and b'"ready"' in data:
+            # lb-bot turns ListenBrainz's 204 ("still computing") into a 200 with
+            # `ready: false` and empty lists, and promises its next call asks
+            # again. A hub copy for ttl 600 would break that promise.
+            try:
+                payload = json.loads(data)
+            except Exception:  # noqa: BLE001 — not JSON: cache as before
+                payload = None
+            if isinstance(payload, dict) and payload.get("ready") is False:
+                return None
         if (ttl is None or not spec.get("live_while_scanning")
                 or b'"running"' not in data):
             return ttl
