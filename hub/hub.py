@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import websockets
 
@@ -2524,6 +2524,33 @@ class HttpProxy:
                 dropped += 1
         return dropped
 
+    @staticmethod
+    def _key_class(key: str) -> Optional[list]:
+        """A cache key's caller class: its last element when that is the
+        `[admin, primary]` pair `call` appends for a caller, else None (a
+        caller-less key, or one that is not JSON)."""
+        try:
+            parts = json.loads(key)
+        except Exception:  # noqa: BLE001
+            return None
+        last = parts[-1] if isinstance(parts, list) and len(parts) == 5 else None
+        if (isinstance(last, list) and len(last) == 2
+                and all(isinstance(x, bool) for x in last)):
+            return last
+        return None
+
+    def invalidate_classes(self, keep: Callable[[Optional[list]], bool]) -> int:
+        """Drop every cached answer whose caller class (`_key_class`) `keep` does
+        not keep, on every route. No generation is bumped: a read in flight is
+        not voided (Q-135: an lb-bot identity change, `LbProxy._set_available`,
+        drops the non-primary classes' answers only). Returns how many went."""
+        dropped = 0
+        for key in list(self._cache):
+            if not keep(self._key_class(key)):
+                del self._cache[key]
+                dropped += 1
+        return dropped
+
     # ----- request handling ------------------------------------------------ #
     @staticmethod
     def _filtered_params(spec: dict, query: str) -> list[tuple[str, str]]:
@@ -3084,7 +3111,8 @@ class LbProxy(HttpProxy):
           - a non-primary caller gets 503 lbbot_too_old instead of the answer
             (an older lb-bot answered it as an admin and the primary user);
           - `identity` goes false (an `lb` frame says so), every lb cache entry
-            is dropped and a health read runs at once (`_identity_lost`).
+            of a non-primary class is dropped (Q-135) and a health read runs at
+            once (`_identity_lost`).
         The primary user's answer is served either way, as with any older
         lb-bot. The hub's own 502/504 (`answered` unset: lb-bot never answered)
         proves nothing and is relayed as before; it is never a 200."""
@@ -3116,7 +3144,8 @@ class LbProxy(HttpProxy):
     def _identity_lost(self) -> None:
         """lb-bot answered without `X-Worbus-Identity`: treat it as an older
         lb-bot until a health read says otherwise (R17). `_set_available` drops
-        `identity` (and broadcasts the `lb` frame) and every cached lb answer."""
+        `identity` (and broadcasts the `lb` frame) and every cached lb answer of
+        a non-primary class (Q-135)."""
         if self.identity:
             log("lbbot answered without X-Worbus-Identity: an older lb-bot; signed-in "
                 "users other than the primary user are refused until a health read "
@@ -3225,9 +3254,16 @@ class LbProxy(HttpProxy):
             self._proof_at = -math.inf
         if value and self.identity != old_identity:
             # lb-bot answers and its identity changed (an older lb-bot was swapped
-            # in, or a new one replaced it): nothing cached on either side of the
-            # change is served across it, and a read in flight is not cached.
-            self.invalidate(set(self.routes))
+            # in, or a new one replaced it): no answer cached for a non-primary
+            # class on either side of the change is served across it. The primary
+            # user's and the hub's own (caller-less) answers stay (Q-135): lb-bot
+            # answers them as the primary user whatever its identity, and an
+            # older one was always allowed to serve them. A non-primary read in
+            # flight across the change is not voided here: one answered without
+            # the proof is refused and never cached (`_answer_refusal`,
+            # `_may_cache`), and `refuse_caller` stops new ones while `identity`
+            # is false.
+            self.invalidate_classes(lambda cls: cls is None or cls[1])
         if value and not was and identity is _LB_KEEP:
             # Became available without reading a health body (lb-bot's push,
             # `mark_alive`): read it now rather than at the next 60 s tick, so a

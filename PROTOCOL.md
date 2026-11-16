@@ -1493,8 +1493,8 @@ does not trust the last read alone:
 - **Reads.** A non-primary caller is served an lb-bot answer only when it carries
   the header. One without it (an older lb-bot answered, as an admin) is replaced
   by the `503 lbbot_too_old` above and is never cached. The hub then drops
-  `identity` (an `lb` frame without it goes out), drops every cached lb answer,
-  and reads `/api/health` at once. A primary user's answer without the header is
+  `identity` (an `lb` frame without it goes out), drops every cached lb answer of
+  a non-primary class, and reads `/api/health` at once. A primary user's answer without the header is
   served, as from any older lb-bot, and has the same effect on `identity`.
 - **Writes.** A non-primary caller's call on any lb route that is not a `GET` is
   forwarded only when lb-bot proved `identity` (an answer with the header, or a
@@ -1508,7 +1508,9 @@ does not trust the last read alone:
   itself again; and whenever lb-bot becomes available without a health read (its
   push to `/lb/notify`, `/lb/fill` or `/lb/index`), the hub reads `/api/health`
   at once rather than at the next 60 s probe. Every change of `identity` while
-  lb-bot answers drops every cached lb answer.
+  lb-bot answers drops every cached lb answer of a non-primary class; the primary
+  user's and the hub's own are kept (lb-bot answers them as the primary user
+  whatever its identity), and no read in flight is voided by it.
 
 Enabled when `LBBOT_URL` is set **and** `HUB_TOKEN` is non-empty. Otherwise
 `/lb/*` answers `503` — except `/lb/status`, which answers `{"configured": false}`.

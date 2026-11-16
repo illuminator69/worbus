@@ -37,6 +37,11 @@ primary user whatever the X-Worbus-* headers say.
   test_cache_from_before_swap_not_served      a non-primary answer cached from the
                                       new lb-bot is not served after the swap,
                                       nor once a new lb-bot is back
+  test_identity_change_keeps_primary_answers  Q-135: lb-bot goes away and a new one
+                                      proves `identity`; the owner's (primary)
+                                      cached wishlist is still served from the
+                                      cache, alice's (admin, not primary) goes
+                                      upstream
 
 Exits non-zero on failure.
 """
@@ -469,6 +474,56 @@ async def t_transitions(nd: FakeNavidrome) -> dict[str, list[str]]:
     return out
 
 
+async def t_identity_change_keeps_primary(nd: FakeNavidrome) -> list[str]:
+    """Q-135: an identity change drops the non-primary classes' cached answers
+    only. The primary user's (and the hub's own, caller-less) answers stay:
+    lb-bot answers them as the primary user whatever its identity."""
+    f = []
+    port = _free_port()
+    lb = StubLbBot(identity=True, port=port)
+    stubs = [lb]
+    h = HubProc(nd.url, LBBOT_URL=f"http://127.0.0.1:{port}")
+    watcher = None
+    try:
+        await h.up()
+        sec = await _secrets(h)
+        await asyncio.sleep(0.5)
+        watcher = await Sock().hello(h.ws_url, {"id": "w-q135", "name": "W"}, token=TOKEN)
+        for who in ("owner", "alice", "owner", "alice"):
+            st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec[who])
+            if st != 200:
+                f.append(f"precondition: {who}'s wishlist answered {st} {p}")
+        if len(lb.calls("/api/wishlist", "GET")) != 2:
+            f.append(f"precondition: owner and alice twice each made "
+                     f"{len(lb.calls('/api/wishlist', 'GET'))} upstream calls, not 2")
+        # lb-bot goes away and a new one comes back and proves `identity`: the
+        # hub's identity moves (False while it was away, True again now).
+        lb.stop()
+        lb2 = await _back_up(h, port, watcher, "Q-135", f)
+        stubs.append(lb2)
+        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["owner"])
+        if st != 200 or lb2.calls("/api/wishlist", "GET"):
+            f.append(f"the owner's wishlist after the identity change: {st}, "
+                     f"{len(lb2.calls('/api/wishlist', 'GET'))} upstream call(s), not 0 "
+                     "(the primary user's cached answer was dropped)")
+        n = len(lb2.calls("/api/wishlist", "GET"))
+        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["alice"])
+        if st != 200 or len(lb2.calls("/api/wishlist", "GET")) - n != 1:
+            f.append(f"alice's wishlist after the identity change: {st}, "
+                     f"{len(lb2.calls('/api/wishlist', 'GET')) - n} upstream call(s), not 1 "
+                     "(a non-primary answer cached before the change was served)")
+    finally:
+        if watcher is not None:
+            await watcher.close()
+        h.stop()
+        for stub in stubs:
+            try:
+                stub.stop()
+            except Exception:  # noqa: BLE001 — already stopped
+                pass
+    return f
+
+
 async def main_async() -> list[str]:
     nd = FakeNavidrome(USERS).start()
     lb = StubLbBot(identity=True)
@@ -507,6 +562,11 @@ async def main_async() -> list[str]:
                       ("read", "test_swap_to_p1_read_refused_not_cached"),
                       ("cache", "test_cache_from_before_swap_not_served")):
         failures += [f"{name}: {x}" for x in tr.get(key, [])]
+    try:
+        got = await t_identity_change_keeps_primary(nd)
+    except Exception:  # noqa: BLE001
+        got = [f"raised:\n{traceback.format_exc()}"]
+    failures += [f"test_identity_change_keeps_primary_answers: {x}" for x in got]
     nd.stop()
     return failures
 
@@ -521,7 +581,8 @@ def main() -> int:
           "cache-and-coalesce-by-role-class(wishlist,fresh,album-status,fills-uncoalesced)/"
           "old-lbbot-refuses-all-but-primary/identity-in-welcome/"
           "lbbot-after-hub-identity-in-one-read/swap-to-p1-write-never-forwarded/"
-          "swap-to-p1-read-refused-not-cached/cache-from-before-swap-not-served")
+          "swap-to-p1-read-refused-not-cached/cache-from-before-swap-not-served/"
+          "identity-change-keeps-primary-answers(Q-135)")
     return 0
 
 
