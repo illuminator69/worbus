@@ -359,12 +359,15 @@ async def t_transitions(nd: FakeNavidrome) -> dict[str, list[str]]:
             out["fw1"].append(f"alice right after lb-bot's push: {st} {p} ({took:.2f} s)")
 
         # ----- a non-primary answer cached from the new lb-bot ----------- #
-        st, b1 = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["bob"])
-        st2, _b2 = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["bob"])
-        if st != 200 or st2 != 200 or len(lb.calls("/api/wishlist", "GET")) != 2:
-            out["cache"].append(f"precondition: bob's wishlist {st}/{st2}, "
-                                f"{len(lb.calls('/api/wishlist', 'GET'))} upstream calls "
-                                "(alice's and bob's), not cached")
+        # Fresh, not the wishlist: since non-admin asks a non-admin's wishlist
+        # read is never cached (`shared: "admin"`, test_lb_wishlist_asks).
+        fq = "/lb/fresh-releases?days=7&limit=7"
+        st, b1 = await asyncio.to_thread(_get, h, fq, sec["bob"])
+        st2, _b2 = await asyncio.to_thread(_get, h, fq, sec["bob"])
+        if st != 200 or st2 != 200 or len(lb.calls("/api/fresh-releases")) != 1:
+            out["cache"].append(f"precondition: bob's Fresh {st}/{st2}, "
+                                f"{len(lb.calls('/api/fresh-releases'))} upstream calls, "
+                                "not 1 (not cached)")
 
         # ----- swap 1: the P1 lb-bot takes the port; the hub is not told -- #
         await asyncio.sleep(1.3)            # past the 1 s proof window
@@ -387,7 +390,7 @@ async def t_transitions(nd: FakeNavidrome) -> dict[str, list[str]]:
         if (st, p) != TOO_OLD or old.calls("/api/wishlist", "POST"):
             out["write"].append(f"alice's (admin) write after the swap: {st} {p}, "
                                 f"{len(old.calls('/api/wishlist', 'POST'))} reached it")
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["bob"])
+        st, p = await asyncio.to_thread(_get, h, fq, sec["bob"])
         if (st, p) != TOO_OLD:
             out["cache"].append(f"after the swap bob was served {st} {p} "
                                 "(the cached answer from the new lb-bot)")
@@ -406,13 +409,13 @@ async def t_transitions(nd: FakeNavidrome) -> dict[str, list[str]]:
         old.stop()
         lb2 = await _back_up(h, port, watcher, "after swap 1", out["cache"])
         stubs.append(lb2)
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["bob"])
-        if st != 200 or len(lb2.calls("/api/wishlist", "GET")) != 1:
+        st, p = await asyncio.to_thread(_get, h, fq, sec["bob"])
+        if st != 200 or len(lb2.calls("/api/fresh-releases")) != 1:
             out["cache"].append(f"bob after the new lb-bot came back: {st}, "
-                                f"{len(lb2.calls('/api/wishlist', 'GET'))} upstream call(s) "
+                                f"{len(lb2.calls('/api/fresh-releases'))} upstream call(s) "
                                 "(the answer cached before the swap was served)")
-        if st == 200 and "addedBy" in json.dumps(p):
-            out["cache"].append("bob was served addedBy")
+        if st == 200 and "artistPlays" in json.dumps(p):
+            out["cache"].append("bob was served artistPlays")
 
         # ----- swap 2: a read reaches the P1 lb-bot while identity is stale #
         lb2.stop()

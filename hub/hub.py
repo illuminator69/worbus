@@ -1214,6 +1214,10 @@ def _nd_native_blocking(method: str, path: str, body: Optional[dict] = None,
 #                kept only LB_SCAN_RUNNING_TTL (LbProxy._cache_ttl)
 #     coalesce: False opts a GET out of sharing an identical in-flight call;
 #                absent means it shares one (see HttpProxy.call)
+#     shared:    "admin" (caller-aware proxies): the answer depends on the caller's
+#                NAME for a caller who is not an admin, so for them the call neither
+#                reads nor writes the cache and is not coalesced; an admin's call,
+#                and a caller-less one, are cached and coalesced as the route says
 #     fallback:  an upstream path retried once when `path` answers 404 — an
 #                upstream older than the route it is asked for
 SONIC_ROUTES: dict[tuple[str, str], dict] = {
@@ -1737,8 +1741,15 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # "I still want this" — the persisted home for a `no_source` failure,
         # which deliberately never auto-retries. In LB_LIBRARY_ROUTES because a
         # landed album is the one event that removes a row from it.
+        #
+        # Non-admin asks (PROTOCOL §15): lb-bot shapes a non-admin's answer by
+        # their NAME (their own `asked`/`declined` rows, `mine`, `askedAt`, their
+        # decline notes), and the cache key carries the class, never the name.
+        # `shared: "admin"`: a non-admin's read is never cached and never joins
+        # another's in flight; an admin's answer is the same for every admin of a
+        # class and is cached as before.
         "method": "GET", "path": "/api/wishlist",
-        "params": (), "cache": True,
+        "params": (), "cache": True, "shared": "admin",
     },
     ("POST", "/lb/wishlist"): {
         "method": "POST", "path": "/api/wishlist",
@@ -1747,6 +1758,13 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     ("POST", "/lb/wishlist/remove"): {
         "method": "POST", "path": "/api/wishlist/remove",
         "body": ("rgid",), "cache": False,
+    },
+    ("POST", "/lb/wishlist/decide"): {
+        # An admin approves or declines a non-admin's ask (PROTOCOL §15). lb-bot's
+        # access table refuses a non-admin (403 `admin_only`); the hub forwards
+        # and decides nothing by role.
+        "method": "POST", "path": "/api/wishlist/decide",
+        "body": ("rgid", "decision", "note"), "cache": False,
     },
     ("GET", "/lb/album/sources"): {
         # Ranked slskd folders for a release-group, so a client can show what it is
@@ -2020,8 +2038,11 @@ for _sync in (("GET", "/lb/index/changes"), ("GET", "/lb/index/keys")):
     LB_ROUTES[_sync]["pool"] = "sync"
 # Writes that make their own cached read stale. `/lb/notify` covers a landing;
 # these cover the user's own action, which no landing announces.
-LB_ROUTES[("POST", "/lb/wishlist")]["invalidates"] = {("GET", "/lb/wishlist")}
-LB_ROUTES[("POST", "/lb/wishlist/remove")]["invalidates"] = {("GET", "/lb/wishlist")}
+# A wishlist write also moves To fix's `counts.asks` (an ask added, approved,
+# declined or withdrawn), which `/lb/attention` carries.
+for _wish in (("POST", "/lb/wishlist"), ("POST", "/lb/wishlist/remove"),
+              ("POST", "/lb/wishlist/decide")):
+    LB_ROUTES[_wish]["invalidates"] = {("GET", "/lb/wishlist"), ("GET", "/lb/attention")}
 LB_ROUTES[("POST", "/lb/artist/release")]["invalidates"] = {("GET", "/lb/artist/discography")}
 # Worbus P1: Scan now. The page's next read must say "scanning", not hand back
 # the cached "never scanned" it opened with (a scan writes the index only when
@@ -2573,12 +2594,16 @@ class HttpProxy:
         cache_params = sorted((k, v) for k, v in params
                               if k not in PROXY_NO_CACHE_PARAMS)
         key_parts: list = [route, upstream_path, cache_params, body]
+        # A route whose answer depends on the caller's NAME for some callers
+        # (`shared`, see the route-spec keys): theirs is read for them alone.
+        alone = False
         if self.caller_aware:
-            # The caller's class (admin, primary), never its name: no lb answer
-            # varies by name, and four variants at most per entry (design §6.4).
-            # Every route, so an answer lb-bot shapes by role (fills, Fresh's
-            # artistPlays, the wishlist's addedBy, Scan now's limits) never
-            # crosses roles from the cache or a coalesced call.
+            # The caller's class (admin, primary), never its name: four variants
+            # at most per entry (design §6.4). Every route, so an answer lb-bot
+            # shapes by role (fills, Fresh's artistPlays, the wishlist's addedBy,
+            # Scan now's limits) never crosses roles from the cache or a
+            # coalesced call. An answer shaped by the NAME (a non-admin's
+            # wishlist: their own asks) is marked `shared` and never keyed here.
             # A call with no caller (the hub's own, or a suite driving the proxy)
             # keeps the classless key it always had.
             # Every CLIENT request reaches here through `handle`, which sets
@@ -2590,10 +2615,11 @@ class HttpProxy:
             caller = _CALLER.get()
             if caller is not None:
                 key_parts.append([caller.admin, caller.primary])
+                alone = spec.get("shared") == "admin" and not caller.admin
         key = json.dumps(key_parts, sort_keys=True, default=str)
         refresh = any(k in PROXY_NO_CACHE_PARAMS and v not in ("", "0", "false")
                       for k, v in params)
-        if spec.get("cache") and not refresh:
+        if spec.get("cache") and not refresh and not alone:
             hit = self._cache_get(key)
             if hit is not None:
                 return hit
@@ -2601,18 +2627,23 @@ class HttpProxy:
         # `coalesce: False` is the index mirror's sync routes and the listening
         # summary / unowned reads: a caller that joins a read which set off before
         # a write (or before the listens import ended) gets the earlier answer.
-        coalesce = (spec["method"] == "GET" and not refresh
+        coalesce = (spec["method"] == "GET" and not refresh and not alone
                     and spec.get("coalesce", True))
         if not coalesce:
+            # `key=None`: nothing this call fetches is cached (`alone`).
             return await self._call_upstream(route, spec, upstream_path, params,
-                                             body, key)
+                                             body, None if alone else key)
         return await _single_flight(
             self._inflight, key,
             lambda: self._call_upstream(route, spec, upstream_path, params, body, key))
 
     async def _call_upstream(self, route: tuple[str, str], spec: dict,
                              upstream_path: str, params: list[tuple[str, str]],
-                             body: Optional[dict], key: str) -> tuple[int, bytes, str]:
+                             body: Optional[dict],
+                             key: Optional[str]) -> tuple[int, bytes, str]:
+        """One upstream call through the route's pool. Its answer is cached under
+        `key` when the route allows; `key=None` caches nothing (a caller whose
+        answer is theirs alone, `shared`)."""
         gen = self._cache_gen.get(route, 0)
         if spec.get("nd"):
             # Asked as a GET with `?n=`, sent upstream as a POST whose body carries
@@ -2675,7 +2706,7 @@ class HttpProxy:
             status, data, ctype = self.augment(spec, status, data)
         data = self._strip(spec, status, data)
         data = self._narrow_error(spec, status, data)
-        if (spec.get("cache") and gen == self._cache_gen.get(route, 0)
+        if (spec.get("cache") and key is not None and gen == self._cache_gen.get(route, 0)
                 and upstream_status == 200 and self._may_cache(proof)):
             ttl = self._cache_ttl(route, spec, data)
             if ttl is not None:
@@ -3114,7 +3145,8 @@ class LbProxy(HttpProxy):
 
     async def _call_upstream(self, route: tuple[str, str], spec: dict,
                              upstream_path: str, params: list[tuple[str, str]],
-                             body: Optional[dict], key: str) -> tuple[int, bytes, str]:
+                             body: Optional[dict],
+                             key: Optional[str]) -> tuple[int, bytes, str]:
         caller = _CALLER.get()
         if caller is not None and not caller.primary and spec["method"] != "GET":
             refused = await self._write_gate()
