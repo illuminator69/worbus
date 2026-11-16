@@ -2952,6 +2952,16 @@ def _lb_identity_of(data: bytes) -> bool:
                              and value == 1)
 
 
+_LB_BUILD_MAX = 128
+
+
+def _lb_build_of(data: bytes) -> Optional[str]:
+    """lb-bot's revision from a health body (`build`, B-095), or None: absent
+    (an older lb-bot), not a string, empty or longer than _LB_BUILD_MAX."""
+    value = (_lb_health_body(data) or {}).get("build")
+    return value if isinstance(value, str) and 0 < len(value) <= _LB_BUILD_MAX else None
+
+
 def _lb_code_of(data: bytes) -> Optional[str]:
     """An lb-bot error body's string `code`, or None (not JSON, not an object,
     no string code)."""
@@ -3049,6 +3059,10 @@ class LbProxy(HttpProxy):
         # every device of its space one identical frame per request.
         self._tells: dict[str, asyncio.Task] = {}
         self._told: dict[str, tuple[float, dict]] = {}
+        # lb-bot's revision (health `build`) as last read; _LB_KEEP until a 200
+        # health answer is read. Kept while lb-bot is away, so a deploy (down,
+        # then up with another build) is seen when it comes back (Ruling 20).
+        self._build: Any = _LB_KEEP
 
     @property
     def upstream(self) -> str:
@@ -3313,8 +3327,24 @@ class LbProxy(HttpProxy):
             if identity:
                 self._proof_at = time.monotonic()
             self._note_missing_config(_lb_missing_config_of(data))
+            self._note_build(_lb_build_of(data))
         else:
             self._set_available(False)
+
+    def _note_build(self, build: Optional[str]) -> None:
+        """Ruling 20: a health answer naming another lb-bot revision than the last
+        one (a deploy; an older lb-bot without `build` counts as one too) drops
+        EVERY cached lb answer, the primary user's and the hub's own included, and
+        voids the reads in flight: a new lb-bot may answer in a new shape, and the
+        6 h routes would otherwise keep the old one. An identity change alone drops
+        the non-primary classes' answers only (`_set_available`, Q-135). The first
+        health answer only records the revision."""
+        old, self._build = self._build, build
+        if old is _LB_KEEP or old == build:
+            return
+        dropped = len(self._cache)
+        self.invalidate(set(self.routes))
+        log(f"lbbot revision changed: every cached lb answer dropped ({dropped})")
 
     def _note_missing_config(self, names: Optional[tuple]) -> None:
         """Log lb-bot's `missingConfig` once each time it changes (Worbus P1): a

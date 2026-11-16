@@ -44,6 +44,11 @@ primary user whatever the X-Worbus-* headers say.
                                       cached Fresh is still served from the
                                       cache, alice's (admin, not primary) goes
                                       upstream
+  test_deploy_flushes_every_answer    Ruling 20: lb-bot comes back with the same
+                                      `build` (an identity change only): the
+                                      owner's cached Fresh is still the cache's;
+                                      then a health read reports a new `build` (a
+                                      deploy): the owner's and alice's go upstream
 
 Exits non-zero on failure.
 """
@@ -75,8 +80,9 @@ PASSWORDS = {**PASSWORDS, CYR: "zhanna-pass-5"}
 
 
 class StubLbBot:
-    def __init__(self, identity: bool, port: int = 0) -> None:
+    def __init__(self, identity: bool, port: int = 0, build: str = "b1") -> None:
         self.identity = identity
+        self.build = build      # /api/health's `build`: the lb-bot revision
         self.slow_s = 0.0
         self.seen: list[dict] = []
         self.lock = threading.Lock()
@@ -117,7 +123,7 @@ class StubLbBot:
                 admin = row["admin"] != "0" or not stub.identity
                 primary = row["primary"] != "0" or not stub.identity
                 if path == "/api/health":
-                    body = {"ok": True, "epoch": "1-a", "headSeq": 3}
+                    body = {"ok": True, "epoch": "1-a", "headSeq": 3, "build": stub.build}
                     if stub.identity:
                         body["identity"] = 1
                     self._send(200, body)
@@ -531,6 +537,56 @@ async def t_identity_change_keeps_primary(nd: FakeNavidrome) -> list[str]:
     return f
 
 
+async def t_deploy_flushes_all(nd: FakeNavidrome) -> list[str]:
+    """Ruling 20: a new lb-bot revision (health `build`) drops every cached lb
+    answer, the primary user's included; an identity change alone does not drop
+    the primary user's (Q-135)."""
+    f = []
+    port = _free_port()
+    lb = StubLbBot(identity=True, port=port)
+    stubs = [lb]
+    h = HubProc(nd.url, LBBOT_URL=f"http://127.0.0.1:{port}")
+    watcher = None
+    q = "/lb/fresh-releases?days=17&limit=17"
+    try:
+        await h.up()
+        sec = await _secrets(h)
+        await asyncio.sleep(0.5)
+        watcher = await Sock().hello(h.ws_url, {"id": "w-r20", "name": "W"}, token=TOKEN)
+        for who in ("owner", "owner"):
+            await asyncio.to_thread(_get, h, q, sec[who])
+        if len(lb.calls("/api/fresh-releases")) != 1:
+            f.append("precondition: the owner's Fresh was not cached")
+        # Identity only: lb-bot goes away and comes back with the same build.
+        lb.stop()
+        lb2 = await _back_up(h, port, watcher, "Ruling 20", f)
+        stubs.append(lb2)
+        await asyncio.to_thread(_get, h, q, sec["owner"])
+        if lb2.calls("/api/fresh-releases"):
+            f.append("an identity change with the same build dropped the owner's cached Fresh")
+        # A deploy: the next health read reports a new build.
+        lb2.build = "b2"
+        st, p = await asyncio.to_thread(_get, h, "/lb/status", sec["owner"])
+        if st != 200 or not lb2.calls("/api/health"):
+            f.append(f"precondition: /lb/status did not read lb-bot's health ({st} {p})")
+        n = len(lb2.calls("/api/fresh-releases"))
+        await asyncio.to_thread(_get, h, q, sec["owner"])
+        if len(lb2.calls("/api/fresh-releases")) - n != 1:
+            f.append(f"after a new build the owner's Fresh made "
+                     f"{len(lb2.calls('/api/fresh-releases')) - n} upstream call(s), not 1 "
+                     "(the primary user's answer from the old revision was served)")
+    finally:
+        if watcher is not None:
+            await watcher.close()
+        h.stop()
+        for stub in stubs:
+            try:
+                stub.stop()
+            except Exception:  # noqa: BLE001 — already stopped
+                pass
+    return f
+
+
 async def main_async() -> list[str]:
     nd = FakeNavidrome(USERS).start()
     lb = StubLbBot(identity=True)
@@ -574,6 +630,11 @@ async def main_async() -> list[str]:
     except Exception:  # noqa: BLE001
         got = [f"raised:\n{traceback.format_exc()}"]
     failures += [f"test_identity_change_keeps_primary_answers: {x}" for x in got]
+    try:
+        got = await t_deploy_flushes_all(nd)
+    except Exception:  # noqa: BLE001
+        got = [f"raised:\n{traceback.format_exc()}"]
+    failures += [f"test_deploy_flushes_every_answer: {x}" for x in got]
     nd.stop()
     return failures
 
@@ -589,7 +650,7 @@ def main() -> int:
           "old-lbbot-refuses-all-but-primary/identity-in-welcome/"
           "lbbot-after-hub-identity-in-one-read/swap-to-p1-write-never-forwarded/"
           "swap-to-p1-read-refused-not-cached/cache-from-before-swap-not-served/"
-          "identity-change-keeps-primary-answers(Q-135)")
+          "identity-change-keeps-primary-answers(Q-135)/deploy-flushes-every-answer(Ruling-20)")
     return 0
 
 

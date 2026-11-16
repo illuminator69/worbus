@@ -1513,7 +1513,9 @@ does not trust the last read alone:
   at once rather than at the next 60 s probe. Every change of `identity` while
   lb-bot answers drops every cached lb answer of a non-primary class; the primary
   user's and the hub's own are kept (lb-bot answers them as the primary user
-  whatever its identity), and no read in flight is voided by it.
+  whatever its identity), and no read in flight is voided by it. A health read naming
+  another lb-bot revision (`build`) than the last one, i.e. a deploy, drops every cached
+  lb answer, the primary user's too, and voids the reads in flight.
 
 Enabled when `LBBOT_URL` is set **and** `HUB_TOKEN` is non-empty. Otherwise
 `/lb/*` answers `503` — except `/lb/status`, which answers `{"configured": false}`.
