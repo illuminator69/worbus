@@ -83,6 +83,13 @@ ACCEPT_SHARED_TOKEN = os.environ.get("HUB_ACCEPT_SHARED_TOKEN", "true").strip().
 SIGNIN_PATH = "/hub/signin"
 SIGNOUT_PATH = "/hub/signout"
 SIGNIN_ND_TIMEOUT = 8.0       # the Navidrome getUser check; past it, navidrome_unreachable
+# Ruling 11: the sign-in check and its user-list read (Q-136) share one budget, so a
+# slow Navidrome's sign-in still answers inside the apps' 15 s; the read gets what is
+# left of it, at most SIGNIN_LIST_MAX_S, and SIGNIN_REST_S is kept for the rest of
+# the sign-in and the answer's way back.
+SIGNIN_BUDGET_S = 10.0
+SIGNIN_LIST_MAX_S = 3.0
+SIGNIN_REST_S = 0.5
 SIGNIN_REFUSALS_MAX = 5       # refused sign-ins per (address, username) ... (R1)
 SIGNIN_REFUSALS_WINDOW = 600.0  # ... in this sliding window; the next one answers 429
 SIGNIN_SALT_MIN = 6
@@ -1214,10 +1221,6 @@ def _nd_native_blocking(method: str, path: str, body: Optional[dict] = None,
 #                kept only LB_SCAN_RUNNING_TTL (LbProxy._cache_ttl)
 #     coalesce: False opts a GET out of sharing an identical in-flight call;
 #                absent means it shares one (see HttpProxy.call)
-#     shared:    "admin" (caller-aware proxies): the answer depends on the caller's
-#                NAME for a caller who is not an admin, so for them the call neither
-#                reads nor writes the cache and is not coalesced; an admin's call,
-#                and a caller-less one, are cached and coalesced as the route says
 #     fallback:  an upstream path retried once when `path` answers 404 — an
 #                upstream older than the route it is asked for
 SONIC_ROUTES: dict[tuple[str, str], dict] = {
@@ -1739,17 +1742,17 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     },
     ("GET", "/lb/wishlist"): {
         # "I still want this" — the persisted home for a `no_source` failure,
-        # which deliberately never auto-retries. In LB_LIBRARY_ROUTES because a
-        # landed album is the one event that removes a row from it.
+        # which deliberately never auto-retries.
         #
-        # Non-admin asks (PROTOCOL §15): lb-bot shapes a non-admin's answer by
-        # their NAME (their own `asked`/`declined` rows, `mine`, `askedAt`, their
-        # decline notes), and the cache key carries the class, never the name.
-        # `shared: "admin"`: a non-admin's read is never cached and never joins
-        # another's in flight; an admin's answer is the same for every admin of a
-        # class and is cached as before.
+        # Never cached and never coalesced, for anyone (non-admin asks, Ruling 10,
+        # PROTOCOL §15): lb-bot shapes the answer by the caller's NAME — a
+        # non-admin's own `asked`/`declined` rows and notes, and on every row,
+        # an admin's included, the caller's own `mine` and `askedAt` — while the
+        # cache key and the in-flight key carry the class, never the name. lb-bot
+        # answers it with one SQLite read. So it is also absent from every
+        # invalidation set: nothing of it is ever held to drop.
         "method": "GET", "path": "/api/wishlist",
-        "params": (), "cache": True, "shared": "admin",
+        "params": (), "cache": False, "coalesce": False,
     },
     ("POST", "/lb/wishlist"): {
         "method": "POST", "path": "/api/wishlist",
@@ -2038,11 +2041,12 @@ for _sync in (("GET", "/lb/index/changes"), ("GET", "/lb/index/keys")):
     LB_ROUTES[_sync]["pool"] = "sync"
 # Writes that make their own cached read stale. `/lb/notify` covers a landing;
 # these cover the user's own action, which no landing announces.
-# A wishlist write also moves To fix's `counts.asks` (an ask added, approved,
-# declined or withdrawn), which `/lb/attention` carries.
+# A wishlist write moves To fix's `counts.asks` (an ask added, approved,
+# declined or withdrawn), which `/lb/attention` carries. (The wishlist read itself
+# is never cached: nothing of it to drop.)
 for _wish in (("POST", "/lb/wishlist"), ("POST", "/lb/wishlist/remove"),
               ("POST", "/lb/wishlist/decide")):
-    LB_ROUTES[_wish]["invalidates"] = {("GET", "/lb/wishlist"), ("GET", "/lb/attention")}
+    LB_ROUTES[_wish]["invalidates"] = {("GET", "/lb/attention")}
 LB_ROUTES[("POST", "/lb/artist/release")]["invalidates"] = {("GET", "/lb/artist/discography")}
 # Worbus P1: Scan now. The page's next read must say "scanning", not hand back
 # the cached "never scanned" it opened with (a scan writes the index only when
@@ -2513,16 +2517,29 @@ class HttpProxy:
             r = tuple(r)
             self._cache_gen[r] = self._cache_gen.get(r, 0) + 1
         wanted = [list(r) for r in routes]
+        if void_in_flight:
+            # A read sent after this call must not JOIN a coalesced read that set
+            # off before it: the bump stops that answer being cached, not being
+            # shared (review finding 5). Its waiters keep their task; the entry
+            # only stops new callers joining (`_single_flight`'s `_done` checks
+            # the entry is still its own before popping it).
+            for key in [k for k in self._inflight if self._key_route(k) in wanted]:
+                del self._inflight[key]
         dropped = 0
         for key in list(self._cache):
-            try:
-                route = json.loads(key)[0]
-            except Exception:  # noqa: BLE001
-                continue
-            if route in wanted:
+            if self._key_route(key) in wanted:
                 del self._cache[key]
                 dropped += 1
         return dropped
+
+    @staticmethod
+    def _key_route(key: str) -> Optional[list]:
+        """A cache or in-flight key's route, `[method, path]`, or None."""
+        try:
+            parts = json.loads(key)
+        except Exception:  # noqa: BLE001
+            return None
+        return parts[0] if isinstance(parts, list) and parts else None
 
     @staticmethod
     def _key_class(key: str) -> Optional[list]:
@@ -2621,16 +2638,14 @@ class HttpProxy:
         cache_params = sorted((k, v) for k, v in params
                               if k not in PROXY_NO_CACHE_PARAMS)
         key_parts: list = [route, upstream_path, cache_params, body]
-        # A route whose answer depends on the caller's NAME for some callers
-        # (`shared`, see the route-spec keys): theirs is read for them alone.
-        alone = False
         if self.caller_aware:
             # The caller's class (admin, primary), never its name: four variants
             # at most per entry (design §6.4). Every route, so an answer lb-bot
-            # shapes by role (fills, Fresh's artistPlays, the wishlist's addedBy,
-            # Scan now's limits) never crosses roles from the cache or a
-            # coalesced call. An answer shaped by the NAME (a non-admin's
-            # wishlist: their own asks) is marked `shared` and never keyed here.
+            # shapes by role (fills, Fresh's artistPlays, Scan now's limits)
+            # never crosses roles from the cache or a coalesced call. An answer
+            # shaped by the NAME (the wishlist: each caller's own `mine`,
+            # `askedAt` and asks) must be a route with `cache: False` and
+            # `coalesce: False`, as `/lb/wishlist` is.
             # A call with no caller (the hub's own, or a suite driving the proxy)
             # keeps the classless key it always had.
             # Every CLIENT request reaches here through `handle`, which sets
@@ -2642,11 +2657,10 @@ class HttpProxy:
             caller = _CALLER.get()
             if caller is not None:
                 key_parts.append([caller.admin, caller.primary])
-                alone = spec.get("shared") == "admin" and not caller.admin
         key = json.dumps(key_parts, sort_keys=True, default=str)
         refresh = any(k in PROXY_NO_CACHE_PARAMS and v not in ("", "0", "false")
                       for k, v in params)
-        if spec.get("cache") and not refresh and not alone:
+        if spec.get("cache") and not refresh:
             hit = self._cache_get(key)
             if hit is not None:
                 return hit
@@ -2654,23 +2668,18 @@ class HttpProxy:
         # `coalesce: False` is the index mirror's sync routes and the listening
         # summary / unowned reads: a caller that joins a read which set off before
         # a write (or before the listens import ended) gets the earlier answer.
-        coalesce = (spec["method"] == "GET" and not refresh and not alone
+        coalesce = (spec["method"] == "GET" and not refresh
                     and spec.get("coalesce", True))
         if not coalesce:
-            # `key=None`: nothing this call fetches is cached (`alone`).
             return await self._call_upstream(route, spec, upstream_path, params,
-                                             body, None if alone else key)
+                                             body, key)
         return await _single_flight(
             self._inflight, key,
             lambda: self._call_upstream(route, spec, upstream_path, params, body, key))
 
     async def _call_upstream(self, route: tuple[str, str], spec: dict,
                              upstream_path: str, params: list[tuple[str, str]],
-                             body: Optional[dict],
-                             key: Optional[str]) -> tuple[int, bytes, str]:
-        """One upstream call through the route's pool. Its answer is cached under
-        `key` when the route allows; `key=None` caches nothing (a caller whose
-        answer is theirs alone, `shared`)."""
+                             body: Optional[dict], key: str) -> tuple[int, bytes, str]:
         gen = self._cache_gen.get(route, 0)
         if spec.get("nd"):
             # Asked as a GET with `?n=`, sent upstream as a POST whose body carries
@@ -2733,7 +2742,7 @@ class HttpProxy:
             status, data, ctype = self.augment(spec, status, data)
         data = self._strip(spec, status, data)
         data = self._narrow_error(spec, status, data)
-        if (spec.get("cache") and key is not None and gen == self._cache_gen.get(route, 0)
+        if (spec.get("cache") and gen == self._cache_gen.get(route, 0)
                 and upstream_status == 200 and self._may_cache(proof)):
             ttl = self._cache_ttl(route, spec, data)
             if ttl is not None:
@@ -3174,8 +3183,7 @@ class LbProxy(HttpProxy):
 
     async def _call_upstream(self, route: tuple[str, str], spec: dict,
                              upstream_path: str, params: list[tuple[str, str]],
-                             body: Optional[dict],
-                             key: Optional[str]) -> tuple[int, bytes, str]:
+                             body: Optional[dict], key: str) -> tuple[int, bytes, str]:
         caller = _CALLER.get()
         if caller is not None and not caller.primary and spec["method"] != "GET":
             refused = await self._write_gate()
@@ -6565,8 +6573,8 @@ _LB_NOTIFY_RENAME = {"release_mbid": "releaseMbid", "nd_artist_id": "ndArtistId"
 #
 # The Deezer rows and `/lb/artist/related` join it for that same reason and no
 # other — their *content* is a chart or a similarity list that a fill does not
-# move — and `/lb/wishlist` for the opposite one: a landing is precisely what
-# takes a row OFF it, so the answer the fill falsifies is the whole list.
+# move. (`/lb/wishlist`, which a landing changes too, is not here because it is
+# never cached at all: non-admin asks, Ruling 10.)
 LB_LIBRARY_ROUTES = {
     ("GET", "/lb/artist/discography"),
     ("GET", "/lb/album/lookup"),
@@ -6574,7 +6582,6 @@ LB_LIBRARY_ROUTES = {
     ("GET", "/lb/artist/related"),
     ("GET", "/lb/deezer/chart"),
     ("GET", "/lb/deezer/editorial"),
-    ("GET", "/lb/wishlist"),
     ("GET", "/lb/fresh-releases"),
     ("GET", "/lb/status"),
     ("GET", "/lb/overrides"),
@@ -9715,6 +9722,7 @@ class Hub:
         if self._refusal_count(rate_key) >= SIGNIN_REFUSALS_MAX:
             log(f"sign-in for {username[:64]!r} from {remote}: too many refused attempts")
             return 429, {"code": "too_many_attempts"}
+        started = time.monotonic()
         try:
             verdict, user = await asyncio.wait_for(
                 asyncio.to_thread(_nd_check_signin_blocking, username, salt, token),
@@ -9736,8 +9744,10 @@ class Hub:
         # re-created under this name has its old space archived and its old
         # devices signed out HERE (R38, `_note_account_ids`), before this sign-in's
         # secret is minted, so it starts in a fresh space at once. A read that
-        # fails leaves sign-in as it was.
-        ids = await self._signin_account_ids()
+        # fails, or does not fit what is left of SIGNIN_BUDGET_S (Ruling 11),
+        # leaves sign-in as it was: the ids then come from the next refresh.
+        left = SIGNIN_BUDGET_S - SIGNIN_REST_S - (time.monotonic() - started)
+        ids = await self._signin_account_ids(min(SIGNIN_LIST_MAX_S, left))
         if ids:
             await self._note_account_ids(ids)
         did = self._device_id_for(key, body.get("deviceId"))
@@ -9761,14 +9771,18 @@ class Hub:
             f"admin={caller.admin} primary={caller.primary}; secret length {len(secret)}")
         return 200, {"deviceId": did, "deviceSecret": secret, "user": caller.wire()}
 
-    async def _signin_account_ids(self) -> dict[str, str]:
+    async def _signin_account_ids(self, budget: float) -> dict[str, str]:
         """Sign-in's one user-list read (Q-136): {key: Navidrome id} from
-        `_list_users`, bounded like the sign-in check itself (each call inside it
-        has USER_REFRESH_TIMEOUT); {} when it is refused, unavailable or slower.
-        Nothing is logged here: a failed read is the ordinary refresh's to report."""
+        `_list_users`, given `budget` seconds in all (Ruling 11: what is left of
+        the sign-in's, at most SIGNIN_LIST_MAX_S); {} when there is no time for
+        it, or it is refused, unavailable or slower. It runs outside R10's
+        back-off and the refresh lock: sign-ins are human-paced, so a failing
+        Navidrome costs one attempt per sign-in. Nothing is logged here: a failed
+        read is the ordinary refresh's to report."""
+        if budget < 0.25:
+            return {}
         try:
-            verdict, _listed = await asyncio.wait_for(self._list_users(),
-                                                      USER_REFRESH_TIMEOUT + 1)
+            verdict, _listed = await asyncio.wait_for(self._list_users(), budget)
         except asyncio.TimeoutError:
             return {}
         if verdict not in ("ok", "partial"):

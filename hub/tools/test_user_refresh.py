@@ -48,6 +48,12 @@ and 401 to one it did not issue.
                                          once (no old queue), the old one archived and
                                          its socket signed out; with the user list
                                          failing, sign-in still succeeds
+  test_slow_navidrome_signin_within_budget
+                                         (Ruling 11) every Navidrome answer takes 7 s:
+                                         the sign-in check passes and the sign-in
+                                         answers 200 within 10 s (both apps give up at
+                                         15 s); the user-list read gets what is left,
+                                         at most 3 s, and is skipped past it
 
 Exits non-zero on failure.
 """
@@ -540,6 +546,29 @@ async def t_recreated_at_signin(nd: FakeNavidrome) -> list[str]:
     return f
 
 
+async def t_slow_signin(nd: FakeNavidrome) -> list[str]:
+    """Ruling 11: the sign-in's user-list read (Q-136) gets what is left of a 10 s
+    budget for the check and the list, at most 3 s: a slow Navidrome's sign-in
+    still answers well inside the apps' 15 s."""
+    f = []
+    h = HubProc(nd.url, HUB_USER_REFRESH_SECS="3600")
+    try:
+        await h.up()
+        nd.hang_s = 7.0      # inside the hub's 8 s per call
+        nd.mode = "hang"
+        t0 = time.monotonic()
+        st, p = await h.signin("bob")
+        took = time.monotonic() - t0
+        if st != 200:
+            f.append(f"bob's sign-in against a 7 s Navidrome answered {st} {p} ({took:.1f} s)")
+        if took >= 10.0:
+            f.append(f"bob's sign-in against a 7 s Navidrome took {took:.1f} s, not under 10 s")
+    finally:
+        nd.mode = "ok"
+        h.stop()
+    return f
+
+
 async def main_async() -> list[str]:
     failures: list[str] = []
     for name, fn in (("test_idle_socket_hears_demotion", t_demotion),
@@ -550,7 +579,8 @@ async def main_async() -> list[str]:
                      ("test_primary_user_never_archived", t_primary_not_archived),
                      ("test_recreated_account_gets_fresh_space", t_recreated),
                      ("test_primary_user_new_id_not_archived", t_primary_new_id),
-                     ("test_recreated_account_fresh_at_signin", t_recreated_at_signin)):
+                     ("test_recreated_account_fresh_at_signin", t_recreated_at_signin),
+                     ("test_slow_navidrome_signin_within_budget", t_slow_signin)):
         nd = FakeNavidrome({k: (v[0], v[1]) for k, v in USERS.items()}).start()
         try:
             got = await fn(nd)
@@ -571,10 +601,11 @@ def main() -> int:
     print("PASS - user refresh: idle-socket-hears-demotion+no-fill-after/one-login-jwt-cached/"
           "relogin-once-on-401/deleted-user-4005-after-500s-change-nothing/"
           "deleted-user-space-archived-new-bob-empty/non-admin-service-account-keeps-flags-logged-once/"
-          "failed-reads-back-off(429,500)-one-login-per-interval/"
+          "failed-reads-back-off(429,500)-one-read-per-interval/"
           "partial-user-list-signs-nobody-out-archives-nothing/primary-user-never-archived/"
           "recreated-account-gets-fresh-space/primary-user-new-id-not-archived/"
-          "recreated-account-fresh-at-signin-list-failing-signin-ok(Q-136)")
+          "recreated-account-fresh-at-signin-list-failing-signin-ok(Q-136)/"
+          "slow-navidrome-signin-under-10s(Ruling-11)")
     return 0
 
 

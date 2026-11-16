@@ -1,34 +1,44 @@
 #!/usr/bin/env python3
 """
-Non-admin asks (plan 2026-11-15, Task H1): the admin decide route, and a
-non-admin's wishlist read is read for them alone.
+Non-admin asks (plan 2026-11-15, Task H1, and its fix round, Ruling 10): the admin
+decide route, and a wishlist read that is never shared.
 
-lb-bot now shapes `GET /api/wishlist` by the caller's NAME (a non-admin sees the
-`asked` and `declined` rows that are theirs, `mine`, `askedAt`, their own note),
-so the hub's cache key, which carries the caller's class and never the name,
-must not hand one non-admin's answer to another: for a caller who is not an
-admin the route neither reads nor writes the cache and is not coalesced
-(`"shared": "admin"`). An admin's answer does not depend on the name and is
-still cached per class.
+lb-bot shapes `GET /api/wishlist` by the caller's NAME: a non-admin sees their own
+`asked` and `declined` rows and notes, and every row, an admin's included, carries
+the caller's own `mine` and `askedAt`. The hub's cache key carries the caller's
+class, never the name, so the hub neither caches nor coalesces the read for anyone
+(Ruling 10): each read is the caller's own upstream call.
 
-Real hub subprocess, the fake Navidrome for sign-in (owner is the admin and
-primary user; alice and bob are not admins), and a stub lb-bot frame copied from
-test_lb_identity's: strict bearer, `identity: 1`, `X-Worbus-Identity: 1` on
-every /api answer. Its wishlist answer names the X-Worbus-User it received.
+Real hub subprocess, the fake Navidrome for sign-in (owner is the admin and primary
+user; carol and dave are admins who are not; alice and bob are not admins), and a
+stub lb-bot frame copied from test_lb_identity's: strict bearer, `identity: 1`,
+`X-Worbus-Identity: 1` on every /api answer. Its wishlist answer names the
+X-Worbus-User it received.
 
-  test_nonadmin_reads_go_upstream_each_time   alice and bob each read twice:
-                                              four upstream calls, each answer
-                                              names its reader
-  test_nonadmin_reads_not_coalesced           alice and bob at the same moment:
-                                              two upstream calls, each their own
-  test_admin_read_still_cached                owner reads twice: one upstream call
+  test_nonadmin_reads_go_upstream_each_time   alice and bob each read twice: four
+                                              upstream calls, each names its reader
+  test_nonadmin_reads_not_coalesced           alice and bob at the same moment: two
+                                              upstream calls, each their own
+  test_admin_reads_go_upstream_each_time      owner reads twice: two upstream calls
+  test_admins_reads_not_coalesced             carol and dave (one class) at the same
+                                              moment: two calls, each their own
+  test_callerless_reads_go_upstream           in process, `LB.call` with no caller
+                                              twice: two upstream calls
   test_decide_forwards_three_keys             POST /lb/wishlist/decide: exactly
-                                              rgid, decision, note go upstream
-                                              (an extra `user` is dropped); not
-                                              cached; a 2xx flushes the owner's
-                                              cached wishlist and attention; a
-                                              non-admin's call is forwarded and
-                                              lb-bot's 403 relayed, flushing nothing
+                                              rgid, decision, note go upstream (an
+                                              extra `user` is dropped); not cached;
+                                              a 2xx flushes the owner's cached
+                                              attention; a non-admin's call is
+                                              forwarded and lb-bot's 403 relayed,
+                                              flushing nothing
+  test_writes_flush_attention                 a non-admin's add and withdrawal (2xx)
+                                              flush the owner's cached attention
+                                              (`counts.asks` moved); a 409 asks_limit
+                                              and a 403 not_yours flush nothing
+  test_refusals_pass_through                  lb-bot's 409 asks_limit and 503
+                                              wishlist_decide_failed reach the client
+                                              byte for byte, flush nothing, and do not
+                                              mark lb-bot down (no `lb` frame)
   test_decide_route_advertised                in /lb/status's `routes`
 
 Exits non-zero on failure.
@@ -50,11 +60,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from fake_navidrome import FakeNavidrome  # noqa: E402
-from test_signin import PASSWORDS, TOKEN, HubProc  # noqa: E402
+from test_signin import ALL_FRAMES, PASSWORDS, TOKEN, HubProc, Sock  # noqa: E402
 
-# alice is NOT an admin here (test_signin's alice is): two non-admins of one class.
+# alice is NOT an admin here (test_signin's alice is): two non-admins of one class;
+# carol and dave: two admins of one class (admin, not primary).
+PASSWORDS = {**PASSWORDS, "dave": "dave-pass-15"}
 USERS = {"owner": (PASSWORDS["owner"], True), "alice": (PASSWORDS["alice"], False),
-         "bob": (PASSWORDS["bob"], False)}
+         "bob": (PASSWORDS["bob"], False), "carol": (PASSWORDS["carol"], True),
+         "dave": (PASSWORDS["dave"], True)}
+ASKS_LIMIT = {"code": "asks_limit",
+              "error": "You have 20 albums waiting for an admin. Withdraw one or wait for an answer."}
+NOT_YOURS = {"code": "not_yours",
+             "error": "Only the person who asked, or an admin, can remove this."}
+DECIDE_FAILED = {"code": "wishlist_decide_failed", "error": "Could not save the decision. Try again."}
 
 
 class StubLbBot:
@@ -110,6 +128,20 @@ class StubLbBot:
                                      "reader": user, "total": 1, "asksWaiting": 1})
                 elif path == "/api/attention":
                     self._send(200, {"counts": {"asks": 1}, "albums": [], "folders": []})
+                elif path == "/api/wishlist" and method == "POST":
+                    if (body or {}).get("rgid") == "limit":
+                        self._send(409, ASKS_LIMIT)
+                    else:
+                        self._send(200, {"ok": True, "added": True, "rgid": (body or {}).get("rgid"),
+                                         "state": "asked", "wishlist": []})
+                elif path == "/api/wishlist/remove":
+                    if (body or {}).get("rgid") == "notmine":
+                        self._send(403, NOT_YOURS)
+                    else:
+                        self._send(200, {"ok": True, "removed": True, "withdrawn": True,
+                                         "rgid": (body or {}).get("rgid"), "wishlist": []})
+                elif path == "/api/wishlist/decide" and (body or {}).get("rgid") == "fault":
+                    self._send(503, DECIDE_FAILED)
                 elif path == "/api/wishlist/decide":
                     if not admin:
                         self._send(403, {"code": "admin_only",
@@ -148,7 +180,7 @@ class StubLbBot:
 
 async def _secrets(h: HubProc) -> dict:
     out = {}
-    for u in ("owner", "alice", "bob"):
+    for u in ("owner", "alice", "bob", "carol", "dave"):
         st, p = await h.signin(u, password=PASSWORDS[u])
         if st != 200:
             raise RuntimeError(f"{u}'s sign-in answered {st} {p}")
@@ -160,33 +192,38 @@ def _get(h: HubProc, path: str, bearer: str) -> tuple[int, object]:
     return h.http("GET", path, None, bearer)
 
 
-async def t_nonadmin_each_time(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+def _n(lb: StubLbBot, path: str, method: str = "GET") -> int:
+    return len(lb.calls(path, method))
+
+
+async def _each_time(h: HubProc, lb: StubLbBot, sec: dict, who: tuple) -> list[str]:
     f = []
-    n = len(lb.calls("/api/wishlist", "GET"))
-    for who in ("alice", "bob", "alice", "bob"):
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec[who])
-        if st != 200 or not isinstance(p, dict) or p.get("reader") != who:
-            f.append(f"{who}'s read answered {st}, reader {p.get('reader') if isinstance(p, dict) else p!r}")
-    got = len(lb.calls("/api/wishlist", "GET")) - n
-    if got != 4:
-        f.append(f"alice and bob reading twice each made {got} upstream calls, not 4 "
-                 "(a non-admin's read was served from the cache)")
+    n = _n(lb, "/api/wishlist")
+    for w in who:
+        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec[w])
+        if st != 200 or not isinstance(p, dict) or p.get("reader") != w:
+            f.append(f"{w}'s read answered {st}, reader "
+                     f"{p.get('reader') if isinstance(p, dict) else p!r}")
+    got = _n(lb, "/api/wishlist") - n
+    if got != len(who):
+        f.append(f"{', '.join(who)} made {got} upstream calls, not {len(who)} "
+                 "(a wishlist read was served from the cache)")
     return f
 
 
-async def t_nonadmin_not_coalesced(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+async def _at_once(h: HubProc, lb: StubLbBot, sec: dict, a: str, b: str) -> list[str]:
     f = []
     lb.slow_s = 1.0
-    n = len(lb.calls("/api/wishlist", "GET"))
+    n = _n(lb, "/api/wishlist")
     try:
         with ThreadPoolExecutor(2) as ex:
-            futs = {w: ex.submit(_get, h, "/lb/wishlist", sec[w]) for w in ("alice", "bob")}
+            futs = {w: ex.submit(_get, h, "/lb/wishlist", sec[w]) for w in (a, b)}
             res = {w: fu.result() for w, fu in futs.items()}
     finally:
         lb.slow_s = 0.0
-    got = len(lb.calls("/api/wishlist", "GET")) - n
+    got = _n(lb, "/api/wishlist") - n
     if got != 2:
-        f.append(f"alice and bob at the same moment made {got} upstream call(s), not 2")
+        f.append(f"{a} and {b} at the same moment made {got} upstream call(s), not 2")
     for who, (st, p) in res.items():
         if st != 200 or not isinstance(p, dict) or p.get("reader") != who:
             f.append(f"{who} at the same moment as the other was answered {st}, "
@@ -194,33 +231,65 @@ async def t_nonadmin_not_coalesced(h: HubProc, lb: StubLbBot, sec: dict) -> list
     return f
 
 
-async def t_admin_cached(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
-    f = []
-    n = len(lb.calls("/api/wishlist", "GET"))
-    for _ in range(2):
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["owner"])
-        if st != 200 or p.get("reader") != "owner":
-            f.append(f"owner's read answered {st} {p}")
-    got = len(lb.calls("/api/wishlist", "GET")) - n
-    if got != 1:
-        f.append(f"owner reading twice made {got} upstream calls, not 1 (an admin's read "
-                 "must still be cached)")
-    return f
+async def t_nonadmin_each_time(h, lb, sec):
+    return await _each_time(h, lb, sec, ("alice", "bob", "alice", "bob"))
+
+
+async def t_nonadmin_not_coalesced(h, lb, sec):
+    return await _at_once(h, lb, sec, "alice", "bob")
+
+
+async def t_admin_each_time(h, lb, sec):
+    return await _each_time(h, lb, sec, ("owner", "owner"))
+
+
+async def t_admins_not_coalesced(h, lb, sec):
+    return await _at_once(h, lb, sec, "carol", "dave")
+
+
+def t_callerless() -> list[str]:
+    """In process: the hub's own (caller-less) `LB.call` is not cached either."""
+    os.environ.setdefault("HUB_TOKEN", "test-token")
+    import hub  # noqa: PLC0415 — the subprocess cases do not need it
+    calls = []
+
+    def up(method, url, payload, token, timeout, label):
+        calls.append(url)
+        return 200, json.dumps({"wishlist": [], "n": len(calls)}).encode(), "application/json"
+
+    original, original_up = hub._proxy_upstream_blocking, type(hub.LB).upstream
+    hub._proxy_upstream_blocking = up
+    type(hub.LB).upstream = property(lambda self: "http://lb.invalid")
+    try:
+        hub.LB._cache.clear()
+        route = ("GET", "/lb/wishlist")
+
+        async def two():
+            for _ in range(2):
+                await hub.LB.call(route, hub.LB_ROUTES[route], [], None)
+        asyncio.run(two())
+    finally:
+        hub._proxy_upstream_blocking = original
+        type(hub.LB).upstream = original_up
+    return [] if len(calls) == 2 else [f"two caller-less reads made {len(calls)} upstream "
+                                       "call(s), not 2"]
+
+
+async def _attention_cached(h: HubProc, lb: StubLbBot, owner: str) -> int:
+    """The owner's attention read, then a second one that must be the cache's."""
+    await asyncio.to_thread(_get, h, "/lb/attention", owner)
+    n = _n(lb, "/api/attention")
+    await asyncio.to_thread(_get, h, "/lb/attention", owner)
+    if _n(lb, "/api/attention") != n:
+        raise RuntimeError("precondition: the owner's attention read was not cached")
+    return n
 
 
 async def t_decide(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
     f = []
     owner = sec["owner"]
-    # Prime the owner's cached wishlist and attention.
-    for path in ("/lb/wishlist", "/lb/attention"):
-        await asyncio.to_thread(_get, h, path, owner)
-    nw, na = len(lb.calls("/api/wishlist", "GET")), len(lb.calls("/api/attention"))
-    for path in ("/lb/wishlist", "/lb/attention"):
-        await asyncio.to_thread(_get, h, path, owner)
-    if (len(lb.calls("/api/wishlist", "GET")), len(lb.calls("/api/attention"))) != (nw, na):
-        f.append("precondition: the owner's wishlist and attention were not cached")
-
-    nd = len(lb.calls("/api/wishlist/decide"))
+    na = await _attention_cached(h, lb, owner)
+    nd = _n(lb, "/api/wishlist/decide", "POST")
     body = {"rgid": "rg-1", "decision": "decline", "note": "not this one",
             "user": "mallory", "admin": True}
     st, p = await asyncio.to_thread(h.http, "POST", "/lb/wishlist/decide", body, owner)
@@ -234,36 +303,84 @@ async def t_decide(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
         f.append(f"lb-bot received {sent[0]['method']} {sent[0]['body']}, not the three keys")
     elif sent[0]["user"] != "owner":
         f.append(f"the decide went upstream as {sent[0]['user']!r}, not the caller")
-
-    for path, up, n in (("/lb/wishlist", "/api/wishlist", nw), ("/lb/attention", "/api/attention", na)):
-        await asyncio.to_thread(_get, h, path, owner)
-        got = len([c for c in lb.calls(up) if c["method"] == "GET"]) - n
-        if got != 1:
-            f.append(f"after the decide the owner's {path} made {got} upstream call(s), "
-                     "not 1 (the cached answer survived the decision)")
+    await asyncio.to_thread(_get, h, "/lb/attention", owner)
+    if _n(lb, "/api/attention") - na != 1:
+        f.append(f"after the decide the owner's attention made {_n(lb, '/api/attention') - na} "
+                 "upstream call(s), not 1 (the cached answer survived the decision)")
 
     # Not cached: the same decide again is a second upstream call.
-    nd = len(lb.calls("/api/wishlist/decide"))
+    nd = _n(lb, "/api/wishlist/decide", "POST")
     st, p = await asyncio.to_thread(h.http, "POST", "/lb/wishlist/decide",
                                     {"rgid": "rg-1", "decision": "decline"}, owner)
-    if st != 200 or len(lb.calls("/api/wishlist/decide")) - nd != 1:
+    if st != 200 or _n(lb, "/api/wishlist/decide", "POST") - nd != 1:
         f.append(f"a second decide answered {st}; "
-                 f"{len(lb.calls('/api/wishlist/decide')) - nd} upstream call(s), not 1")
+                 f"{_n(lb, '/api/wishlist/decide', 'POST') - nd} upstream call(s), not 1")
 
     # A non-admin's decide: the hub forwards; lb-bot's access table refuses; a
     # refusal flushes nothing.
-    await asyncio.to_thread(_get, h, "/lb/wishlist", owner)
-    nw = len(lb.calls("/api/wishlist", "GET"))
-    nd = len(lb.calls("/api/wishlist/decide"))
+    na = await _attention_cached(h, lb, owner)
+    nd = _n(lb, "/api/wishlist/decide", "POST")
     st, p = await asyncio.to_thread(h.http, "POST", "/lb/wishlist/decide",
                                     {"rgid": "rg-1", "decision": "approve"}, sec["bob"])
     if st != 403 or not isinstance(p, dict) or p.get("code") != "admin_only":
         f.append(f"bob's decide answered {st} {p}, not lb-bot's 403 admin_only")
-    if len(lb.calls("/api/wishlist/decide")) - nd != 1:
+    if _n(lb, "/api/wishlist/decide", "POST") - nd != 1:
         f.append("bob's decide was not forwarded (lb-bot decides who may)")
-    await asyncio.to_thread(_get, h, "/lb/wishlist", owner)
-    if len(lb.calls("/api/wishlist", "GET")) != nw:
-        f.append("a refused decide flushed the owner's cached wishlist")
+    await asyncio.to_thread(_get, h, "/lb/attention", owner)
+    if _n(lb, "/api/attention") != na:
+        f.append("a refused decide flushed the owner's cached attention")
+    return f
+
+
+async def t_writes_flush_attention(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    f = []
+    owner, alice = sec["owner"], sec["alice"]
+    for what, path, rgid, want in (("add", "/lb/wishlist", "rg-7", 200),
+                                   ("withdrawal", "/lb/wishlist/remove", "rg-7", 200),
+                                   ("409 asks_limit add", "/lb/wishlist", "limit", 409),
+                                   ("403 not_yours removal", "/lb/wishlist/remove", "notmine", 403)):
+        na = await _attention_cached(h, lb, owner)
+        body = {"rgid": rgid, "artist": "A", "title": "T"} if path == "/lb/wishlist" else {"rgid": rgid}
+        st, p = await asyncio.to_thread(h.http, "POST", path, body, alice)
+        if st != want:
+            f.append(f"alice's {what} answered {st} {p}, not {want}")
+        await asyncio.to_thread(_get, h, "/lb/attention", owner)
+        got = _n(lb, "/api/attention") - na
+        if got != (1 if want == 200 else 0):
+            f.append(f"after alice's {what} the owner's attention made {got} upstream call(s), "
+                     f"not {1 if want == 200 else 0}")
+    return f
+
+
+async def t_passthrough(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    f = []
+    owner = sec["owner"]
+    watcher = await Sock().hello(h.ws_url, {"id": "w-asks", "name": "W"}, token=TOKEN)
+    try:
+        for who, path, body, want, payload in (
+                ("alice", "/lb/wishlist", {"rgid": "limit", "artist": "A", "title": "T"},
+                 409, ASKS_LIMIT),
+                ("owner", "/lb/wishlist/decide", {"rgid": "fault", "decision": "approve"},
+                 503, DECIDE_FAILED)):
+            na = await _attention_cached(h, lb, owner)
+            nf = len(watcher.frames)
+            st, _p = await asyncio.to_thread(h.http, "POST", path, body, sec[who])
+            raw = ALL_FRAMES[-1]
+            if st != want or raw != json.dumps(payload):
+                f.append(f"{who}'s {path} answered {st} {raw!r}, not lb-bot's {want} "
+                         f"{json.dumps(payload)!r} byte for byte")
+            await asyncio.to_thread(_get, h, "/lb/attention", owner)
+            if _n(lb, "/api/attention") != na:
+                f.append(f"lb-bot's {want} on {path} flushed the owner's cached attention")
+            await asyncio.sleep(0.3)
+            lbf = [fr for fr in watcher.frames[nf:] if fr.get("t") == "lb"]
+            if lbf:
+                f.append(f"lb-bot's {want} on {path} sent an `lb` frame: {lbf}")
+        st, p = await asyncio.to_thread(_get, h, "/lb/status", owner)
+        if st != 200 or p.get("upstreamReachable") is not True:
+            f.append(f"after the refusals /lb/status says {st} {p}")
+    finally:
+        await watcher.close()
     return f
 
 
@@ -286,8 +403,11 @@ async def main_async() -> list[str]:
         await asyncio.sleep(0.5)
         for name, fn in (("test_nonadmin_reads_go_upstream_each_time", t_nonadmin_each_time),
                          ("test_nonadmin_reads_not_coalesced", t_nonadmin_not_coalesced),
-                         ("test_admin_read_still_cached", t_admin_cached),
+                         ("test_admin_reads_go_upstream_each_time", t_admin_each_time),
+                         ("test_admins_reads_not_coalesced", t_admins_not_coalesced),
                          ("test_decide_forwards_three_keys", t_decide),
+                         ("test_writes_flush_attention", t_writes_flush_attention),
+                         ("test_refusals_pass_through", t_passthrough),
                          ("test_decide_route_advertised", t_advertised)):
             try:
                 got = await fn(h, lb, sec)
@@ -303,14 +423,20 @@ async def main_async() -> list[str]:
 
 def main() -> int:
     failures = asyncio.run(main_async())
+    try:
+        got = t_callerless()
+    except Exception:  # noqa: BLE001
+        got = [f"raised:\n{traceback.format_exc()}"]
+    failures += [f"test_callerless_reads_go_upstream: {x}" for x in got]
     for x in failures:
         print(f"FAIL - {x}")
     if failures:
         return 1
-    print("PASS - lb wishlist asks: nonadmin-reads-go-upstream-each-time/"
-          "nonadmin-reads-not-coalesced/admin-read-still-cached/"
-          "decide-forwards-three-keys-uncached-flushes-wishlist-and-attention/"
-          "nonadmin-decide-forwarded-refusal-flushes-nothing/decide-route-advertised")
+    print("PASS - lb wishlist asks: wishlist-never-cached-never-coalesced(nonadmins,admins,"
+          "one-admin-class-at-once,callerless)/decide-forwards-three-keys-uncached-flushes-attention/"
+          "nonadmin-decide-forwarded-refusal-flushes-nothing/add-and-withdrawal-flush-attention/"
+          "409-and-403-flush-nothing/409-asks_limit-and-503-decide_failed-pass-through/"
+          "decide-route-advertised")
     return 0
 
 

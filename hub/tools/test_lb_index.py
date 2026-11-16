@@ -197,16 +197,17 @@ def static_checks() -> list[str]:
         if tuple(spec.get("params") or ()) != params:
             failures.append(f"{route} params = {spec.get('params')!r}, expected {params!r}")
     # I-006: these two opt out too (tools/test_lb_listening_routes.py asserts why),
-    # and B-233's progress reads (tools/test_lb_fill_reads_not_coalesced.py).
+    # B-233's progress reads (tools/test_lb_fill_reads_not_coalesced.py), and the
+    # wishlist, shaped by the caller's name (Ruling 10, tools/test_lb_wishlist_asks.py).
     LISTENING_NO_COALESCE = (("GET", "/lb/listening/summary"), ("GET", "/lb/listening/unowned"),
-                             ("GET", "/lb/fills"), ("GET", "/lb/gap"))
+                             ("GET", "/lb/fills"), ("GET", "/lb/gap"), ("GET", "/lb/wishlist"))
     # `coalesce` is a new key and absent must mean today's behaviour everywhere else.
     for table in (hub.LB_ROUTES, hub.SONIC_ROUTES, hub.PREVIEW_ROUTES):
         for route, spec in table.items():
             if route in (changes, keys, *LISTENING_NO_COALESCE):
                 continue
             if "coalesce" in spec:
-                failures.append(f"{route} grew a coalesce key; only the sync routes, "
+                failures.append(f"{route} grew a coalesce key; only the sync routes, the wishlist, "
                                 "the listening summary/unowned reads and the fills/gap "
                                 "progress reads opt out")
     for route in (changes, keys, ("POST", "/lb/index")):

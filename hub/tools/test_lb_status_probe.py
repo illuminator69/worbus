@@ -93,10 +93,12 @@ async def run() -> list[str]:
     if status != 504 or not json.loads(body).get("busy"):
         failures.append(f"a timeout should be 504 busy, got {status} {body[:80]!r}")
 
-    # a successful write invalidates its own read
-    wl_get = ("GET", "/lb/wishlist")
-    key = json.dumps([wl_get, "/api/wishlist", [], None], sort_keys=True, default=str)
-    hub.LB._cache_put(key, 200, b'{"wishlist":[]}', "application/json")
+    # a successful write invalidates the read it makes stale: the wishlist itself is
+    # never cached (Ruling 10), so the cached read an add drops is To fix's
+    # `/lb/attention` (its `counts.asks` moved)
+    att_get = ("GET", "/lb/attention")
+    key = json.dumps([att_get, "/api/attention", [], None], sort_keys=True, default=str)
+    hub.LB._cache_put(key, 200, b'{"counts":{}}', "application/json")
     hub._proxy_upstream_blocking = lambda *a, **k: (200, b'{"ok":true}', "application/json")
     type(hub.LB).upstream = property(lambda self: "http://lb.invalid")
     try:
@@ -106,7 +108,7 @@ async def run() -> list[str]:
         hub._proxy_upstream_blocking = original
         type(hub.LB).upstream = original_upstream
     if hub.LB._cache_get(key) is not None:
-        failures.append("adding to the wishlist left the cached wishlist in place")
+        failures.append("adding to the wishlist left the cached attention in place")
     return failures
 
 

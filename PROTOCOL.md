@@ -1484,10 +1484,10 @@ signed-in users."}`, admins included, and the client renders lb-bot as
 unavailable. The hub's cache and in-flight coalescing are keyed by the caller's
 class `(admin, primary)` on every lb route, never by name, so an answer lb-bot
 shapes by role (fills, Fresh's `artistPlays`, the wishlist's `addedBy`, Scan
-now's limits) never crosses roles. **One answer is shaped by the name:** a
-non-admin's `GET /lb/wishlist` (their own asks, §15 "Asks"), which the hub
-therefore neither caches nor coalesces for a non-admin caller; an admin's is
-cached per class as before.
+now's limits) never crosses roles. **One answer is shaped by the name:**
+`GET /lb/wishlist` (a non-admin's own asks, and on every row, an admin's too, the
+caller's own `mine` and `askedAt`; §15 "Asks"), which the hub therefore neither
+caches nor coalesces, for anyone.
 
 **Identity is proved per answer, not per probe.** lb-bot (this round on) puts
 `X-Worbus-Identity: 1` on **every** `/api` answer, refusals and errors included.
@@ -1555,7 +1555,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/deezer/editorial` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
 | `GET /lb/deezer/genres` | same | — | 6 h (**not** cleared by `/lb/notify`) |
 | `POST /lb/resolve-link` | same | body `url` | — |
-| `GET /lb/wishlist` | same | — | 60 s for an admin (cleared by `/lb/notify`); **a non-admin's read is never cached and never coalesced** (it carries their own asks) |
+| `GET /lb/wishlist` | same | — | **never, and never coalesced, for anyone** (every row carries the caller's own `mine`/`askedAt`; a non-admin's list holds their own asks) |
 | `POST /lb/wishlist` | same | `rgid`, `artist`, `title` | — (a non-admin's add is an ask; `409 asks_limit`) |
 | `POST /lb/wishlist/remove` | same | `rgid` | — (a non-admin withdraws their own ask; `403 not_yours`) |
 | `POST /lb/wishlist/decide` | same | `rgid`, `decision` (`approve`/`decline`), `note` | — (admins; lb-bot answers a non-admin `403 admin_only`) |
@@ -1616,9 +1616,9 @@ fast and sync pools; the route's own timeout on the default one) into `503 {"err
 "busy": true}` rather than a dropped connection; identical `GET`s in flight share
 one upstream call (except the two sync routes and the listening `summary` / `unowned`, whose specs say `coalesce: False`); a timed-out upstream is `504 {"busy": true}` and a refused one
 `502 {"down": true}`, so a client can say which. `POST /lb/wishlist`,
-`/lb/wishlist/remove`, `/lb/wishlist/decide` and `/lb/artist/release` invalidate their own cached reads on
-success (the three wishlist writes also `/lb/attention`, whose `counts.asks` they move)
-— `/lb/notify` covers a landing, not the user's own action.
+`/lb/wishlist/remove`, `/lb/wishlist/decide` and `/lb/artist/release` invalidate the cached reads they make
+stale on success (the three wishlist writes `/lb/attention`, whose `counts.asks` they move; the wishlist read
+itself is never cached) — `/lb/notify` covers a landing, not the user's own action.
 
 **Two TTLs that look wrong and are not.** `/lb/album/similar` is cached for six
 hours and `/lb/artist/similar` for sixty seconds, from the same upstream
@@ -1650,9 +1650,8 @@ false; a stale badge is a tile that offers to fetch a record already on disk.
 `/lb/artist/related` is in the same invalidation set but is **not** cached long:
 it keeps the 60 s default, like its sibling `/lb/artist/similar` and for the same
 reason (the expensive half is cached upstream, the marking is recomputed per call).
-`/lb/wishlist` is in the
-invalidation set for the opposite reason: a landing is precisely what takes a row
-*off* it, so the whole list is what the fill falsifies.
+`/lb/wishlist`, which a landing changes too (it takes a row *off* it), is not in the
+set because the hub never caches it (§15 "Asks").
 
 **Asks (non-admin asks, 2026-11-15).** A non-admin's wishlist add is an *ask* that
 nothing downloads until an admin approves it; lb-bot decides all of it (its access
@@ -1667,14 +1666,21 @@ admin's rows also carry `addedBy`, `askers` (`[{user, askedAt}]`, oldest first),
 `asksNeedApproval` (lb-bot's setting, default `true`), `asksWaitingMax` (20) and
 `asksWaiting` (the caller's own `asked` rows; for an admin all of them).
 `POST /lb/wishlist` by a non-admin with approval on makes a new row `asked`, or adds
-the caller as one more asker on an existing row without moving its `state`; past
-`asksWaitingMax` it answers `409 {"code": "asks_limit", "error": "You have 20 albums
-waiting for an admin. Withdraw one or wait for an answer."}`. By an admin it approves
+the caller as one more asker on an existing row without moving its `state`. Only an
+add that would make a **new** waiting ask for the caller counts against the limit:
+when they already have `asksWaitingMax` rows `asked`, it answers `409 {"code":
+"asks_limit", "error": "You have 20 albums waiting for an admin. Withdraw one or wait
+for an answer."}`; asking again for a row they already asked for, or joining a
+`wanted` or `declined` row, is never refused. By an admin it approves
 an `asked` or `declined` row. `POST /lb/wishlist/decide {rgid, decision, note?}`
 (admins) answers `{ok, changed, row, wishlist}`: `approve` makes an `asked` or
 `declined` row `wanted`, `decline` makes an `asked` row `declined` with the note
 (≤ 500 characters); anything else is `changed: false`; `404 not_found`, `400
-bad_decision`. `POST /lb/wishlist/remove` by a non-admin withdraws their own ask
+bad_decision`, and `503 {"code": "wishlist_decide_failed"}` for a server fault
+(nothing changed: try again). **Three different 503s** can answer these routes —
+the hub's own `{"busy": true}` (no slot), `{"code": "lbbot_too_old"}` and lb-bot's
+`wishlist_decide_failed` — so a client reads `code` (and `busy`), never the status
+alone. `POST /lb/wishlist/remove` by a non-admin withdraws their own ask
 (`withdrawn: true`; the row goes too when nobody else asks and it is not `wanted`)
 and answers `403 {"code": "not_yours", …}` on a row that is not `mine`.
 `/lb/attention`'s `counts.asks` is the number of `asked` rows. After every change
@@ -2117,11 +2123,14 @@ in it (it polls every 2 s for the first minute, then every 30 s). Only that even
   `GET /lb/artist/discography` returns (rebuilt field by field, bounded).
 
 **The hub clears its cached lb-bot answers before broadcasting a `library` frame**
-(the nine routes in `LB_LIBRARY_ROUTES`: discography, fresh-releases, status, the
+(the routes in `LB_LIBRARY_ROUTES`: discography, fresh-releases, status, the
 two lookups' ownership-marked one, `artist/similar`, `artist/related`, the two
-Deezer rows and the wishlist; the long-TTL MusicBrainz routes are left alone), and bumps
+Deezer rows and `overrides`; the long-TTL MusicBrainz routes are left alone; the
+wishlist is never cached), and bumps
 those routes' cache generations so a read already in flight cannot write its
-pre-landing answer back. Generations are **per route**: an invalidation voids only
+pre-landing answer back. It also stops new reads from **joining** such a read: a
+re-read sent on the frame is its own upstream call, not a share of the answer from
+before the notice. Generations are **per route**: an invalidation voids only
 in-flight reads of the routes it names, and a read of any other route still caches. Without that, every client's re-read was served the hub's own 60 s old copy.
 
 Clients: Feishin re-reads the discography on either event, re-reads its Navidrome
@@ -2137,7 +2146,7 @@ discography.
 to every user): lb-bot sends `{"event": "wishlistChanged"}` after a wishlist add, a
 decision that changed a row, or a removal or withdrawal, and the hub broadcasts
 exactly `{"t": "library", "event": "wishlistChanged"}` after dropping its cached
-wishlist and attention answers like any notice. A client re-reads its wishlist (an
+attention answers like any notice (the wishlist is never cached). A client re-reads its wishlist (an
 admin also its To fix counts) and **nothing else**: it is not a library change, and
 an app that answers every `library` frame with a library refresh does one per ask.
 

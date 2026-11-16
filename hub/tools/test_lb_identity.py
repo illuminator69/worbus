@@ -17,10 +17,12 @@ primary user whatever the X-Worbus-* headers say.
   test_headers_carry_the_caller       owner, alice, bob, the legacy token (as the
                                       primary user), and a non-Latin name sent as
                                       UTF-8 bytes (R11); all three headers always
-  test_cache_key_carries_role_class   /lb/wishlist and /lb/fresh-releases (cached)
-                                      and /lb/album/status (coalesced): an admin's answer
+  test_cache_key_carries_role_class   /lb/fresh-releases (cached) and
+                                      /lb/album/status (coalesced): an admin's answer
                                       never reaches a non-admin, nor a primary
-                                      user's a non-primary; one class still shares
+                                      user's a non-primary; one class still shares;
+                                      the wishlist (never cached, Ruling 10) is
+                                      shaped by each caller's own headers
   test_old_lbbot_refuses_all_but_primary
   test_identity_advertised_in_welcome
   test_lbbot_after_hub_identity_in_one_read   F-W1: the hub starts first; lb-bot's
@@ -39,7 +41,7 @@ primary user whatever the X-Worbus-* headers say.
                                       nor once a new lb-bot is back
   test_identity_change_keeps_primary_answers  Q-135: lb-bot goes away and a new one
                                       proves `identity`; the owner's (primary)
-                                      cached wishlist is still served from the
+                                      cached Fresh is still served from the
                                       cache, alice's (admin, not primary) goes
                                       upstream
 
@@ -208,19 +210,22 @@ async def t_headers(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
 
 async def t_cache_roles(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
     f = []
-    # /lb/wishlist: alice (admin) first, then bob (not) — bob must not get addedBy.
+    # /lb/wishlist is never cached (Ruling 10): each read is its caller's own,
+    # shaped by their headers — alice (admin) gets addedBy, bob (not) does not.
     st, a = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["alice"])
     st, b = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["bob"])
     if "addedBy" not in json.dumps(a):
         f.append(f"alice's wishlist has no addedBy: {a}")
     if "addedBy" in json.dumps(b):
-        f.append("bob was served alice's cached wishlist (addedBy)")
-    n = len(lb.calls("/api/wishlist"))
-    st, c = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["owner"])   # admin+primary: own class
-    st, d = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["legacy"])  # same class as owner
-    if len(lb.calls("/api/wishlist")) != n + 1:
+        f.append("bob's wishlist carries addedBy")
+    # One class still shares a cached route: owner and the legacy token.
+    q = "/lb/fresh-releases?days=31&limit=6"
+    n = len(lb.calls("/api/fresh-releases"))
+    st, c = await asyncio.to_thread(_get, h, q, sec["owner"])   # admin+primary: own class
+    st, d = await asyncio.to_thread(_get, h, q, sec["legacy"])  # same class as owner
+    if len(lb.calls("/api/fresh-releases")) != n + 1:
         f.append(f"owner and the legacy token (one class) made "
-                 f"{len(lb.calls('/api/wishlist')) - n} upstream calls, not 1 (cache unused)")
+                 f"{len(lb.calls('/api/fresh-releases')) - n} upstream calls, not 1 (cache unused)")
     # /lb/fresh-releases: the primary user's artistPlays never reaches alice.
     st, o = await asyncio.to_thread(_get, h, "/lb/fresh-releases?days=30&limit=5", sec["owner"])
     st, al = await asyncio.to_thread(_get, h, "/lb/fresh-releases?days=30&limit=5", sec["alice"])
@@ -489,28 +494,30 @@ async def t_identity_change_keeps_primary(nd: FakeNavidrome) -> list[str]:
         sec = await _secrets(h)
         await asyncio.sleep(0.5)
         watcher = await Sock().hello(h.ws_url, {"id": "w-q135", "name": "W"}, token=TOKEN)
+        # A cached route (the wishlist is never cached, Ruling 10).
+        q = "/lb/fresh-releases?days=13&limit=13"
         for who in ("owner", "alice", "owner", "alice"):
-            st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec[who])
+            st, p = await asyncio.to_thread(_get, h, q, sec[who])
             if st != 200:
-                f.append(f"precondition: {who}'s wishlist answered {st} {p}")
-        if len(lb.calls("/api/wishlist", "GET")) != 2:
+                f.append(f"precondition: {who}'s Fresh answered {st} {p}")
+        if len(lb.calls("/api/fresh-releases")) != 2:
             f.append(f"precondition: owner and alice twice each made "
-                     f"{len(lb.calls('/api/wishlist', 'GET'))} upstream calls, not 2")
+                     f"{len(lb.calls('/api/fresh-releases'))} upstream calls, not 2")
         # lb-bot goes away and a new one comes back and proves `identity`: the
         # hub's identity moves (False while it was away, True again now).
         lb.stop()
         lb2 = await _back_up(h, port, watcher, "Q-135", f)
         stubs.append(lb2)
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["owner"])
-        if st != 200 or lb2.calls("/api/wishlist", "GET"):
-            f.append(f"the owner's wishlist after the identity change: {st}, "
-                     f"{len(lb2.calls('/api/wishlist', 'GET'))} upstream call(s), not 0 "
+        st, p = await asyncio.to_thread(_get, h, q, sec["owner"])
+        if st != 200 or lb2.calls("/api/fresh-releases"):
+            f.append(f"the owner's Fresh after the identity change: {st}, "
+                     f"{len(lb2.calls('/api/fresh-releases'))} upstream call(s), not 0 "
                      "(the primary user's cached answer was dropped)")
-        n = len(lb2.calls("/api/wishlist", "GET"))
-        st, p = await asyncio.to_thread(_get, h, "/lb/wishlist", sec["alice"])
-        if st != 200 or len(lb2.calls("/api/wishlist", "GET")) - n != 1:
-            f.append(f"alice's wishlist after the identity change: {st}, "
-                     f"{len(lb2.calls('/api/wishlist', 'GET')) - n} upstream call(s), not 1 "
+        n = len(lb2.calls("/api/fresh-releases"))
+        st, p = await asyncio.to_thread(_get, h, q, sec["alice"])
+        if st != 200 or len(lb2.calls("/api/fresh-releases")) - n != 1:
+            f.append(f"alice's Fresh after the identity change: {st}, "
+                     f"{len(lb2.calls('/api/fresh-releases')) - n} upstream call(s), not 1 "
                      "(a non-primary answer cached before the change was served)")
     finally:
         if watcher is not None:
@@ -578,7 +585,7 @@ def main() -> int:
     if failures:
         return 1
     print("PASS - lb identity: headers-carry-the-caller(+legacy-as-primary,+utf8-name)/"
-          "cache-and-coalesce-by-role-class(wishlist,fresh,album-status,fills-uncoalesced)/"
+          "cache-and-coalesce-by-role-class(fresh,album-status,fills-uncoalesced)+wishlist-own-headers/"
           "old-lbbot-refuses-all-but-primary/identity-in-welcome/"
           "lbbot-after-hub-identity-in-one-read/swap-to-p1-write-never-forwarded/"
           "swap-to-p1-read-refused-not-cached/cache-from-before-swap-not-served/"
