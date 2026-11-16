@@ -1704,6 +1704,46 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         "params": ("limit", "genre"), "cache": True,
         "ttl": PROXY_CACHE_TTL_LONG, "timeout": PROXY_SLOW_TIMEOUT,
     },
+    # ---- Discovery stage 2: three ListenBrainz reads (PROTOCOL §15) ----
+    ("GET", "/lb/artist/popularity"): {
+        # How much ListenBrainz's users play each of an artist's release groups
+        # (`total_listen_count`), in ListenBrainz's order, with a `popular` mark on
+        # the top three plain Albums. An artist ListenBrainz does not know answers
+        # 200 `{"known": false, "albums": []}`, which is an answer like any other.
+        #
+        # NOT in LB_LIBRARY_ROUTES: the rows carry release-group ids and play
+        # counts, no ownership, so a landed album falsifies nothing here, and the
+        # upstream body is large (a popular artist is ~1.3 MB at ListenBrainz) —
+        # an hour's cache is what keeps a discography page from asking again.
+        "method": "GET", "path": "/api/artist/popularity",
+        "params": ("mbid",), "cache": True, "ttl": 3600,
+        "error_keys": LB_SCREEN_ERROR_KEYS,
+    },
+    ("GET", "/lb/charts/listenbrainz"): {
+        # ListenBrainz's sitewide top release groups and artists for a week, month
+        # or year, ownership-marked by release-group id (`releaseOwned`,
+        # `releaseAlbumId`; artists by MBID). While ListenBrainz computes a range it
+        # answers 204 and lb-bot says `ready: false` with empty lists.
+        #
+        # Ten minutes, and in LB_LIBRARY_ROUTES: the chart barely moves, the
+        # ownership badges do, and a stale one is a tile offering a record already
+        # on disk. `range` and `limit` MUST be named here or every range answers
+        # with the default week (an unlisted parameter is dropped silently).
+        "method": "GET", "path": "/api/charts/listenbrainz",
+        "params": ("range", "limit"), "cache": True, "ttl": 600,
+        "error_keys": LB_SCREEN_ERROR_KEYS,
+    },
+    ("GET", "/lb/playlists/missing"): {
+        # The albums the review's playlist scan named that the library lacks, with
+        # the playlists that named them (primary user only: lb-bot refuses anyone
+        # else, and the refusal passes through `error_keys`). A scan, a landing or
+        # a hidden group all change it, so 60 s and in LB_ATTENTION_ROUTES (a
+        # terminal fill push and `/lb/notify` drop it). No parameters: the caller
+        # is the hub's `X-Worbus-*` headers, never a query value.
+        "method": "GET", "path": "/api/playlists/missing",
+        "params": (), "cache": True, "ttl": 60,
+        "error_keys": LB_SCREEN_ERROR_KEYS,
+    },
     ("GET", "/lb/deezer/editorial"): {
         # Deezer's own editorial selections — the same shape and the same rules
         # as the chart above.
@@ -6506,17 +6546,20 @@ LB_LIBRARY_ROUTES = {
     ("GET", "/lb/artist/related"),
     ("GET", "/lb/deezer/chart"),
     ("GET", "/lb/deezer/editorial"),
+    ("GET", "/lb/charts/listenbrainz"),
     ("GET", "/lb/wishlist"),
     ("GET", "/lb/fresh-releases"),
     ("GET", "/lb/status"),
     ("GET", "/lb/overrides"),
 }
 
-# P6 (§15.6): the two screen reads whose answer a fill's ending or a landing makes
+# P6 (§15.6): the two screen reads (and, since discovery stage 2, the weekly-playlists
+# read, which a landing empties) whose answer a fill's ending or a landing makes
 # wrong. Dropped by a terminal fill push (the client re-reads on that frame, and a
 # 20 s-old cached count would still say the fill was running) and by `/lb/notify`.
 # Not on progress pushes: they arrive every few seconds and change no count.
-LB_ATTENTION_ROUTES = frozenset({("GET", "/lb/attention"), ("GET", "/lb/activity")})
+LB_ATTENTION_ROUTES = frozenset({("GET", "/lb/attention"), ("GET", "/lb/activity"),
+                                 ("GET", "/lb/playlists/missing")})
 
 # One discography release row, in the exact shape GET /lb/artist/discography
 # returns it, so a client can patch its copy without re-reading the page.

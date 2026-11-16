@@ -1590,6 +1590,9 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `POST /lb/listening/sync` | same | — (any body is dropped) | — |
 | `GET /lb/attention` | `GET /api/attention` | — | 20 s (fast pool; cleared by a settling `fill` push and by `/lb/notify`, §15.6) |
 | `GET /lb/activity` | `GET /api/activity` | — | 20 s (fast pool; cleared like `/lb/attention`, §15.6) |
+| `GET /lb/artist/popularity` | `GET /api/artist/popularity` | `mbid` | 1 h (not cleared by `/lb/notify`: no ownership in the rows; §15.8) |
+| `GET /lb/charts/listenbrainz` | `GET /api/charts/listenbrainz` | `range`, `limit` | 10 min (cleared by `/lb/notify`; §15.8) |
+| `GET /lb/playlists/missing` | `GET /api/playlists/missing` | — | 60 s (cleared like `/lb/attention`: a settling `fill` push and `/lb/notify`; primary user only, §15.8) |
 | `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs` | **never** (§19) |
 | `GET /lb/clip/audio` | `GET /api/clip/audio` | `id` | **never**; the body is audio bytes, not JSON (§19) |
 
@@ -2942,6 +2945,30 @@ the person sets only `NAVIDROME_URL`, `NAVIDROME_USER` and `NAVIDROME_PASSWORD`:
 name here (one service secret, minted into `/data/hub/service-secret`, for both `HUB_TOKEN` and
 `LB_BOT_HUB_TOKEN`; the two loopback addresses) wherever the env does not set it. **Deploy order for this change: the hub first**, then lb-bot: a hub that sends its token to an
 older lb-bot is harmless, while an lb-bot that requires it from an older hub refuses every `/lb/*` call.
+
+### 15.8 Discovery stage 2: three ListenBrainz reads
+
+Three read routes, forwarded unchanged; lb-bot reads ListenBrainz and the library, the hub only lists them
+(parameters named in the table above, anything else dropped, a non-200 cut to `error`/`code`/`down`/`busy`).
+An lb-bot older than these answers `404`, which a client reads as "no such row". All three need a signed-in user;
+`/lb/playlists/missing` is also the **primary user's only** (lb-bot answers `403 {"code": "admin_only"}` or its
+own refusal otherwise, and it passes through).
+
+- **`GET /lb/artist/popularity?mbid=`** (1 h) -> `{ mbid, source: "ListenBrainz", known, albums: [{ rgid, plays,
+  listeners, type, secondaryTypes, popular }], fetchedAt }`. `albums` are ListenBrainz's order (by listens), at
+  most 500, one row per release group; `popular` is true for the three highest `plays` of type `Album` with no
+  secondary type. An artist ListenBrainz does not know is `200` with `known: false` and `albums: []`, cached
+  like any answer. A missing or malformed `mbid` is `400`; ListenBrainz down or too slow is `502
+  {error, code: "listenbrainz_unavailable"}`, never cached. Not cleared by `/lb/notify`: the rows carry no ownership.
+- **`GET /lb/charts/listenbrainz?range=week|month|year&limit=1..50`** (10 min, default `week` / `20`) ->
+  `{ range, source: "ListenBrainz", albums: [{ rgid, title, artist, artistMbids, plays, coverUrl, releaseOwned,
+  releaseAlbumId }], artists: [{ mbid, name, plays, owned, artistId }], ready, fetchedAt }`. Ownership is by
+  release-group MBID (`releaseAlbumId` may be empty on an owned row) and artist MBID. `ready: false` with empty
+  lists while ListenBrainz is still computing the range. Any other `range` is `400`. Cleared by `/lb/notify`.
+- **`GET /lb/playlists/missing`** (60 s) -> `{ albums: [{ groupId, rgid, artist, album, coverUrl, missingCount,
+  total, playlists: [names] }], looseTracks, scannedAt, pendingRescan }`: the review's playlist-origin album
+  groups, not hidden, that carry an `rgid`; `pendingRescan` counts those scanned before lb-bot recorded the id.
+  Cleared like `/lb/attention`. No host path, peer or source name passes.
 
 ---
 
