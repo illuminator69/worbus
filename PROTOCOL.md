@@ -772,7 +772,7 @@ socket stays perfectly healthy. See §3.2 and §12.2.
 | `devices` | `[<DeviceInfo>...]` | device joins/leaves/goes active, or a row changed (reachability, volume) |
 | `savedQueues` | `{ queues:[<SavedQueue>...] }` | saved-queue history changed (§8.3); also in `welcome` |
 | `mixes` | `{ mixes:[<Mix>...] }` | "Mixed for You" recipes changed (§17); also in `welcome` |
-| `library` | `{ event, releaseMbid?, rgid?, artist?, album?, ndArtistId?, ndAlbumIds?, row? }` | lb-bot placed an album (`albumPlaced`), Navidrome indexed it (`albumIndexed`), or an artist's discography scan ended (`artistScanned`) (§15.1). Empty fields are omitted, so an `artistScanned` frame has no `releaseMbid` |
+| `library` | `{ event, releaseMbid?, rgid?, artist?, album?, ndArtistId?, ndAlbumIds?, row? }` | lb-bot placed an album (`albumPlaced`), Navidrome indexed it (`albumIndexed`), or an artist's discography scan ended (`artistScanned`), or the wishlist changed (`wishlistChanged`, nothing else in it: re-read the wishlist only) (§15.1). Empty fields are omitted, so an `artistScanned` frame has no `releaseMbid` |
 | `fill` | **admin users' sockets only** (Worbus P2; a legacy-token socket is the primary user's). `{ kind, key, ... }` — for `kind: "album"` the `album/status` view minus `files[]`, keyed by `rgid`; for `kind: "gap"` a gap summary keyed by review-group id; for `kind: "wishlist"` a landing keyed by `rgid` | lb-bot's ledger moved (state or throttled progress) (§15.1). Touches nothing in the library, so clients update one ledger row and refetch nothing |
 | `index` | `{ seq, epoch, progress? }` | lb-bot's library-index head moved, or its first-run build's `progress` did (§15.3, §15.7). Carries no rows: clients pull `/lb/index/changes` from their own cursor. Not a library event either — nothing is refetched |
 | `station` | `{ stationId, seq, rev, character, exhausted, stopped, name, origin }` | a station's cursor, steering, character or exhaustion changed (§18.2). Only with `"station"` in `welcome.features` |
@@ -1484,7 +1484,10 @@ signed-in users."}`, admins included, and the client renders lb-bot as
 unavailable. The hub's cache and in-flight coalescing are keyed by the caller's
 class `(admin, primary)` on every lb route, never by name, so an answer lb-bot
 shapes by role (fills, Fresh's `artistPlays`, the wishlist's `addedBy`, Scan
-now's limits) never crosses roles.
+now's limits) never crosses roles. **One answer is shaped by the name:** a
+non-admin's `GET /lb/wishlist` (their own asks, §15 "Asks"), which the hub
+therefore neither caches nor coalesces for a non-admin caller; an admin's is
+cached per class as before.
 
 **Identity is proved per answer, not per probe.** lb-bot (this round on) puts
 `X-Worbus-Identity: 1` on **every** `/api` answer, refusals and errors included.
@@ -1552,9 +1555,10 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/deezer/editorial` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
 | `GET /lb/deezer/genres` | same | — | 6 h (**not** cleared by `/lb/notify`) |
 | `POST /lb/resolve-link` | same | body `url` | — |
-| `GET /lb/wishlist` | same | — | 60 s (cleared by `/lb/notify`) |
-| `POST /lb/wishlist` | same | `rgid`, `artist`, `title` | — |
-| `POST /lb/wishlist/remove` | same | `rgid` | — |
+| `GET /lb/wishlist` | same | — | 60 s for an admin (cleared by `/lb/notify`); **a non-admin's read is never cached and never coalesced** (it carries their own asks) |
+| `POST /lb/wishlist` | same | `rgid`, `artist`, `title` | — (a non-admin's add is an ask; `409 asks_limit`) |
+| `POST /lb/wishlist/remove` | same | `rgid` | — (a non-admin withdraws their own ask; `403 not_yours`) |
+| `POST /lb/wishlist/decide` | same | `rgid`, `decision` (`approve`/`decline`), `note` | — (admins; lb-bot answers a non-admin `403 admin_only`) |
 | `GET /lb/artist/lookup` | same | `q` | 60 s |
 | `GET /lb/album/lookup` | same | `q` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/meta/artist` | `GET /api/meta/artist` | `mbid`, `name`, `refresh` | 6 h |
@@ -1612,8 +1616,9 @@ fast and sync pools; the route's own timeout on the default one) into `503 {"err
 "busy": true}` rather than a dropped connection; identical `GET`s in flight share
 one upstream call (except the two sync routes and the listening `summary` / `unowned`, whose specs say `coalesce: False`); a timed-out upstream is `504 {"busy": true}` and a refused one
 `502 {"down": true}`, so a client can say which. `POST /lb/wishlist`,
-`/lb/wishlist/remove` and `/lb/artist/release` invalidate their own cached reads on
-success — `/lb/notify` covers a landing, not the user's own action.
+`/lb/wishlist/remove`, `/lb/wishlist/decide` and `/lb/artist/release` invalidate their own cached reads on
+success (the three wishlist writes also `/lb/attention`, whose `counts.asks` they move)
+— `/lb/notify` covers a landing, not the user's own action.
 
 **Two TTLs that look wrong and are not.** `/lb/album/similar` is cached for six
 hours and `/lb/artist/similar` for sixty seconds, from the same upstream
@@ -1648,6 +1653,34 @@ reason (the expensive half is cached upstream, the marking is recomputed per cal
 `/lb/wishlist` is in the
 invalidation set for the opposite reason: a landing is precisely what takes a row
 *off* it, so the whole list is what the fill falsifies.
+
+**Asks (non-admin asks, 2026-11-15).** A non-admin's wishlist add is an *ask* that
+nothing downloads until an admin approves it; lb-bot decides all of it (its access
+table and the read's shape), the hub only forwards. Each row of `GET /lb/wishlist`
+carries, besides `rgid, artist, title, addedAt, lastTriedAt, attempts, lastReason`:
+`state` (`wanted` | `asked` | `declined`), `mine` (the caller asked for it or added
+it), `askedAt` (the caller's own ask time, `0` when not `mine`) and `note` (the
+decline note, `""` unless `declined`; a non-admin sees it only on a `mine` row). An
+admin's rows also carry `addedBy`, `askers` (`[{user, askedAt}]`, oldest first),
+`decidedBy`, `decidedAt`. A non-admin's list holds every `wanted` row plus their own
+`asked` and `declined` rows; an admin's holds all. The envelope adds
+`asksNeedApproval` (lb-bot's setting, default `true`), `asksWaitingMax` (20) and
+`asksWaiting` (the caller's own `asked` rows; for an admin all of them).
+`POST /lb/wishlist` by a non-admin with approval on makes a new row `asked`, or adds
+the caller as one more asker on an existing row without moving its `state`; past
+`asksWaitingMax` it answers `409 {"code": "asks_limit", "error": "You have 20 albums
+waiting for an admin. Withdraw one or wait for an answer."}`. By an admin it approves
+an `asked` or `declined` row. `POST /lb/wishlist/decide {rgid, decision, note?}`
+(admins) answers `{ok, changed, row, wishlist}`: `approve` makes an `asked` or
+`declined` row `wanted`, `decline` makes an `asked` row `declined` with the note
+(≤ 500 characters); anything else is `changed: false`; `404 not_found`, `400
+bad_decision`. `POST /lb/wishlist/remove` by a non-admin withdraws their own ask
+(`withdrawn: true`; the row goes too when nobody else asks and it is not `wanted`)
+and answers `403 {"code": "not_yours", …}` on a row that is not `mine`.
+`/lb/attention`'s `counts.asks` is the number of `asked` rows. After every change
+lb-bot sends `/lb/notify {"event": "wishlistChanged"}` (§15.1). An lb-bot without
+asks sends no `state`: a client reads that as `wanted`, `mine` false. A hub without
+`POST /lb/wishlist/decide` in `routes`: a client shows no Approve/Decline.
 
 **`/lb/artist/related` is deliberately not more rows on `/lb/artist/similar`.**
 Deezer is a third similarity source beside ListenBrainz Labs and Last.fm, but the
@@ -2073,7 +2106,7 @@ fields include the per-fill `leftOut` and `allFiles` (§15.5).
   device posting here can flip `welcome.lb.available` to true, and broadcast one
   `lb` frame, until the next 60 s probe says otherwise (§15.3).
 
-**Three `library` events.** `albumPlaced` is sent at placement, *before* Navidrome's scan — a
+**Four `library` events.** `albumPlaced` is sent at placement, *before* Navidrome's scan — a
 client re-reading the library then mostly sees it as it was. `albumIndexed` is sent
 by lb-bot's verifier once Navidrome's scan has finished and a placed track is found
 in it (it polls every 2 s for the first minute, then every 30 s). Only that event carries:
@@ -2099,6 +2132,14 @@ answers `albumIndexed` + `ndAlbumIds` with `DbRepository.syncAlbumsById` (one
 90 s debounce), falls back to a bounded `newest` walk for events without ids, and
 then bumps `libraryRevision`, which makes the artist page re-read Room and the
 discography.
+
+**`wishlistChanged`** carries nothing else, deliberately (no album, no name: it goes
+to every user): lb-bot sends `{"event": "wishlistChanged"}` after a wishlist add, a
+decision that changed a row, or a removal or withdrawal, and the hub broadcasts
+exactly `{"t": "library", "event": "wishlistChanged"}` after dropping its cached
+wishlist and attention answers like any notice. A client re-reads its wishlist (an
+admin also its To fix counts) and **nothing else**: it is not a library change, and
+an app that answers every `library` frame with a library refresh does one per ask.
 
 **`artistScanned`** carries only `ndArtistId` and `artist`: a discography scan
 (`POST /lb/artist/discography`) finished or failed. It changes lb-bot's index and

@@ -9731,6 +9731,15 @@ class Hub:
             return 401, {"code": "navidrome_refused"}
         canonical = user["username"]
         key = _space_key(canonical)
+        # Q-136: Navidrome's id for each account, read now rather than at the next
+        # user refresh (up to USER_REFRESH_SECS away): an account deleted and
+        # re-created under this name has its old space archived and its old
+        # devices signed out HERE (R38, `_note_account_ids`), before this sign-in's
+        # secret is minted, so it starts in a fresh space at once. A read that
+        # fails leaves sign-in as it was.
+        ids = await self._signin_account_ids()
+        if ids:
+            await self._note_account_ids(ids)
         did = self._device_id_for(key, body.get("deviceId"))
         # A re-sign-in of the same device replaces its old secret (design §7 RACES).
         for h in [h for h, r in self.device_auth.items()
@@ -9741,12 +9750,30 @@ class Hub:
             "user": key, "deviceId": did, "createdAt": int(time.time() * 1000)}
         self.user_flags[key] = {"name": canonical, "admin": user["adminRole"],
                                 "checkedAt": int(time.time() * 1000)}
-        self.space_for(key)   # R16: a name Navidrome just confirmed
+        sp = self.space_for(key)   # R16: a name Navidrome just confirmed
+        if sp.navidrome_id is None and ids.get(key):
+            # A new space learns its account's id now, so a re-creation before the
+            # next refresh is seen by the next sign-in too.
+            sp.navidrome_id = ids[key]
         self._save()
         caller = self.caller_for(key)
         log(f"sign-in: {canonical!r} on device {did[:8]} ({name[:64]!r}, {platform[:32]}); "
             f"admin={caller.admin} primary={caller.primary}; secret length {len(secret)}")
         return 200, {"deviceId": did, "deviceSecret": secret, "user": caller.wire()}
+
+    async def _signin_account_ids(self) -> dict[str, str]:
+        """Sign-in's one user-list read (Q-136): {key: Navidrome id} from
+        `_list_users`, bounded like the sign-in check itself (each call inside it
+        has USER_REFRESH_TIMEOUT); {} when it is refused, unavailable or slower.
+        Nothing is logged here: a failed read is the ordinary refresh's to report."""
+        try:
+            verdict, _listed = await asyncio.wait_for(self._list_users(),
+                                                      USER_REFRESH_TIMEOUT + 1)
+        except asyncio.TimeoutError:
+            return {}
+        if verdict not in ("ok", "partial"):
+            return {}
+        return dict(self._listed_ids)
 
     async def signout(self, headers: Any) -> tuple[int, dict]:
         """POST /hub/signout with the device's secret: forget that credential. The

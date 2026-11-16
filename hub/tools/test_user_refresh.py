@@ -24,7 +24,7 @@ and 401 to one it did not issue.
   test_failed_reads_back_off             (R10, review Important 1) while /auth/login
                                          answers 429, and again while Navidrome
                                          answers 500: a burst of hellos and lb calls
-                                         inside one interval makes at most one login,
+                                         inside one interval makes at most one read,
                                          and the next interval tries again
   test_partial_user_list_signs_nobody_out
                                          (R21) /api/user answering fewer rows than its
@@ -42,6 +42,12 @@ and 401 to one it did not issue.
                                          with an unchanged id archive nothing
   test_primary_user_new_id_not_archived  (R38) the primary user under a new id: the
                                          stored id follows, nothing is archived
+  test_recreated_account_fresh_at_signin (Q-136) HUB_USER_REFRESH_SECS large, so no
+                                         refresh runs: alice deleted and re-created
+                                         under a new id signs in to a fresh space at
+                                         once (no old queue), the old one archived and
+                                         its socket signed out; with the user list
+                                         failing, sign-in still succeeds
 
 Exits non-zero on failure.
 """
@@ -262,26 +268,34 @@ async def t_backoff(nd: FakeNavidrome) -> list[str]:
             st, alice = await h.signin("alice")
             if st != 200:
                 return [f"alice's sign-in answered {st} {alice}"]
+            # Q-136: the sign-in read the user list, so the hub holds a JWT. Revoked
+            # here, so a refresh needs a login again (429) or fails before one (500).
+            nd.revoke_tokens()
             nd.login_calls = 0
             if case == "login answering 429":
                 nd.login_limit = 0
+                tries = lambda: nd.login_calls  # noqa: E731 — one login per read
             else:
                 nd.mode = "500"
+                # A held (revoked) JWT: /api/user answers 500 before any login.
+                # Hellos and lb calls never reach Navidrome: each request is a read.
+                base = nd.requests
+                tries = lambda: nd.requests - base  # noqa: E731
             t0 = time.monotonic()
             made = await _burst(h, [TOKEN, alice["deviceSecret"]], 2.5)
-            within = nd.login_calls
+            within = tries()
             if within > 1:
                 f.append(f"{case}: {made} hellos and lb calls inside one interval made "
-                         f"{within} logins, not at most 1")
+                         f"{within} reads, not at most 1")
             if within < 1:
-                f.append(f"{case}: no login was tried at all (the burst never asked)")
+                f.append(f"{case}: no read was tried at all (the burst never asked)")
             # The next interval tries again: not stuck after a failure.
             await asyncio.sleep(max(0.0, 4.3 - (time.monotonic() - t0)))
             await asyncio.to_thread(h.http, "GET", "/lb/wishlist", None, TOKEN, None, 5)
-            if not await _until(lambda: nd.login_calls > within, 3):
-                f.append(f"{case}: no login was tried in the next interval")
-            if nd.login_calls > within + 1:
-                f.append(f"{case}: the next interval made {nd.login_calls - within} logins")
+            if not await _until(lambda: tries() > within, 3):
+                f.append(f"{case}: no read was tried in the next interval")
+            if tries() > within + 1:
+                f.append(f"{case}: the next interval made {tries() - within} reads")
         finally:
             nd.login_limit = None
             nd.mode = "ok"
@@ -463,6 +477,69 @@ async def t_primary_new_id(nd: FakeNavidrome) -> list[str]:
     return f
 
 
+async def t_recreated_at_signin(nd: FakeNavidrome) -> list[str]:
+    """Q-136: sign-in reads Navidrome's user list once, so an account re-created
+    under the same name does not sit in the old space until the next refresh."""
+    f = []
+    saved = nd.users["alice"]
+    h = HubProc(nd.url, HUB_USER_REFRESH_SECS="3600")
+    try:
+        await h.up()
+        alice, ap = await _connect(h, "alice")
+        await alice.ws.send(json.dumps({"t": "act", "action": "setQueue",
+                                        "tracks": [{"id": "OLDALICE", "title": "x"}],
+                                        "index": 0, "positionMs": 0, "play": False}))
+        await asyncio.sleep(0.5)
+        old_id = saved.get("id")
+        if not old_id or (_state(h).get("users", {}).get("alice") or {}).get("navidromeId") != old_id:
+            f.append("alice's first sign-in did not record her Navidrome id: "
+                     f"{(_state(h).get('users', {}).get('alice') or {}).get('navidromeId')!r}")
+        # Deleted and re-created: same name, a new account (a new id).
+        nd.users["alice"] = {"password": "recreated-alice-52", "admin": True}
+        st, na = await h.signin("alice", password="recreated-alice-52")
+        if st != 200:
+            f.append(f"the new alice's sign-in answered {st} {na}")
+            return f
+        s2 = await Sock().hello(h.ws_url, {"id": na["deviceId"], "name": "new alice"},
+                                secret=na["deviceSecret"])
+        w = s2.first("welcome") or {}
+        wq = [t.get("id") for t in (w.get("session") or {}).get("queue", [])]
+        if wq:
+            f.append(f"the new alice signed in to the old space: queue {wq}")
+        if s2.close_code is not None:
+            f.append(f"the new alice's own socket was closed ({s2.close_code})")
+        await alice.wait_closed(3)
+        if alice.close_code != 4005:
+            f.append(f"the old alice's socket: close {alice.close_code}, not 4005")
+        raw = _state(h)
+        arch = [v for k, v in (raw.get("archivedUsers") or {}).items() if k.startswith("alice@")]
+        q = [t.get("id") for t in ((arch[0].get("space") or {}).get("session") or {})
+             .get("queue", [])] if arch else []
+        if len(arch) != 1 or q != ["OLDALICE"]:
+            f.append(f"the old alice's space was not archived: {len(arch)} entr(y/ies), "
+                     f"queue {q}")
+        new_id = nd.users["alice"].get("id")
+        if not new_id or new_id == old_id or (
+                (raw.get("users", {}).get("alice") or {}).get("navidromeId") != new_id):
+            f.append("the new alice's space does not carry the new id")
+        await s2.close()
+        # The user list failing (its JWT revoked, every login after it 429):
+        # sign-in goes on as before.
+        nd.revoke_tokens()
+        nd.login_limit = nd.login_calls
+        lists = nd.user_list_calls
+        st, nb = await h.signin("bob")
+        if st != 200:
+            f.append(f"with the user list failing, bob's sign-in answered {st} {nb}")
+        if nd.user_list_calls == lists:
+            f.append("bob's sign-in did not try the user list at all")
+    finally:
+        nd.login_limit = None
+        nd.users["alice"] = saved
+        h.stop()
+    return f
+
+
 async def main_async() -> list[str]:
     failures: list[str] = []
     for name, fn in (("test_idle_socket_hears_demotion", t_demotion),
@@ -472,7 +549,8 @@ async def main_async() -> list[str]:
                      ("test_partial_user_list_signs_nobody_out", t_partial_list),
                      ("test_primary_user_never_archived", t_primary_not_archived),
                      ("test_recreated_account_gets_fresh_space", t_recreated),
-                     ("test_primary_user_new_id_not_archived", t_primary_new_id)):
+                     ("test_primary_user_new_id_not_archived", t_primary_new_id),
+                     ("test_recreated_account_fresh_at_signin", t_recreated_at_signin)):
         nd = FakeNavidrome({k: (v[0], v[1]) for k, v in USERS.items()}).start()
         try:
             got = await fn(nd)
@@ -495,7 +573,8 @@ def main() -> int:
           "deleted-user-space-archived-new-bob-empty/non-admin-service-account-keeps-flags-logged-once/"
           "failed-reads-back-off(429,500)-one-login-per-interval/"
           "partial-user-list-signs-nobody-out-archives-nothing/primary-user-never-archived/"
-          "recreated-account-gets-fresh-space/primary-user-new-id-not-archived")
+          "recreated-account-gets-fresh-space/primary-user-new-id-not-archived/"
+          "recreated-account-fresh-at-signin-list-failing-signin-ok(Q-136)")
     return 0
 
 
