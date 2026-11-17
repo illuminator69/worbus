@@ -372,11 +372,12 @@ out of the URL. `/lb/wishlist` is the persisted home for a `no_source` failure �
 that deliberately never auto-retries, so a wishlist is where `retryable: false` becomes an action
 instead of a dead end.
 
-All four are in `LB_LIBRARY_ROUTES`, but for two different reasons worth keeping straight. The
-Deezer rows are cached six hours because a chart barely moves — what moves is the ownership badge
-on each row, and a stale one offers to fetch a record already on disk (`artist/related` carries
-the same badge but keeps a 60 s cache, like `artist/similar`). The wishlist is there for the
-opposite reason: a landing is precisely what takes a row *off* it.
+The Deezer rows and `artist/related` are in `LB_LIBRARY_ROUTES`. The Deezer rows are cached six
+hours because a chart barely moves — what moves is the ownership badge on each row, and a stale one
+offers to fetch a record already on disk (`artist/related` carries the same badge but keeps a 60 s
+cache, like `artist/similar`). The wishlist is never cached at all: since non-admin asks
+(2026-11-15) every row carries the caller's own `mine` and `askedAt`, and the hub's cache is keyed
+by role, never by name.
 
 **A download is reviewed, not fired blind.** `/lb/album/sources` returns the ranked Soulseek
 folders with coverage paired against the canonical MusicBrainz tracklist (never a file count) and

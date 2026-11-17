@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import websockets
 
@@ -83,6 +83,13 @@ ACCEPT_SHARED_TOKEN = os.environ.get("HUB_ACCEPT_SHARED_TOKEN", "true").strip().
 SIGNIN_PATH = "/hub/signin"
 SIGNOUT_PATH = "/hub/signout"
 SIGNIN_ND_TIMEOUT = 8.0       # the Navidrome getUser check; past it, navidrome_unreachable
+# Ruling 11: the sign-in check and its user-list read (Q-136) share one budget, so a
+# slow Navidrome's sign-in still answers inside the apps' 15 s; the read gets what is
+# left of it, at most SIGNIN_LIST_MAX_S, and SIGNIN_REST_S is kept for the rest of
+# the sign-in and the answer's way back.
+SIGNIN_BUDGET_S = 10.0
+SIGNIN_LIST_MAX_S = 3.0
+SIGNIN_REST_S = 0.5
 SIGNIN_REFUSALS_MAX = 5       # refused sign-ins per (address, username) ... (R1)
 SIGNIN_REFUSALS_WINDOW = 600.0  # ... in this sliding window; the next one answers 429
 SIGNIN_SALT_MIN = 6
@@ -1780,10 +1787,17 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     },
     ("GET", "/lb/wishlist"): {
         # "I still want this" — the persisted home for a `no_source` failure,
-        # which deliberately never auto-retries. In LB_LIBRARY_ROUTES because a
-        # landed album is the one event that removes a row from it.
+        # which deliberately never auto-retries.
+        #
+        # Never cached and never coalesced, for anyone (non-admin asks, Ruling 10,
+        # PROTOCOL §15): lb-bot shapes the answer by the caller's NAME — a
+        # non-admin's own `asked`/`declined` rows and notes, and on every row,
+        # an admin's included, the caller's own `mine` and `askedAt` — while the
+        # cache key and the in-flight key carry the class, never the name. lb-bot
+        # answers it with one SQLite read. So it is also absent from every
+        # invalidation set: nothing of it is ever held to drop.
         "method": "GET", "path": "/api/wishlist",
-        "params": (), "cache": True,
+        "params": (), "cache": False, "coalesce": False,
     },
     ("POST", "/lb/wishlist"): {
         "method": "POST", "path": "/api/wishlist",
@@ -1792,6 +1806,13 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     ("POST", "/lb/wishlist/remove"): {
         "method": "POST", "path": "/api/wishlist/remove",
         "body": ("rgid",), "cache": False,
+    },
+    ("POST", "/lb/wishlist/decide"): {
+        # An admin approves or declines a non-admin's ask (PROTOCOL §15). lb-bot's
+        # access table refuses a non-admin (403 `admin_only`); the hub forwards
+        # and decides nothing by role.
+        "method": "POST", "path": "/api/wishlist/decide",
+        "body": ("rgid", "decision", "note"), "cache": False,
     },
     ("GET", "/lb/album/sources"): {
         # Ranked slskd folders for a release-group, so a client can show what it is
@@ -2066,8 +2087,12 @@ for _sync in (("GET", "/lb/index/changes"), ("GET", "/lb/index/keys")):
     LB_ROUTES[_sync]["pool"] = "sync"
 # Writes that make their own cached read stale. `/lb/notify` covers a landing;
 # these cover the user's own action, which no landing announces.
-LB_ROUTES[("POST", "/lb/wishlist")]["invalidates"] = {("GET", "/lb/wishlist")}
-LB_ROUTES[("POST", "/lb/wishlist/remove")]["invalidates"] = {("GET", "/lb/wishlist")}
+# A wishlist write moves To fix's `counts.asks` (an ask added, approved,
+# declined or withdrawn), which `/lb/attention` carries. (The wishlist read itself
+# is never cached: nothing of it to drop.)
+for _wish in (("POST", "/lb/wishlist"), ("POST", "/lb/wishlist/remove"),
+              ("POST", "/lb/wishlist/decide")):
+    LB_ROUTES[_wish]["invalidates"] = {("GET", "/lb/attention")}
 LB_ROUTES[("POST", "/lb/artist/release")]["invalidates"] = {("GET", "/lb/artist/discography")}
 # Worbus P1: Scan now. The page's next read must say "scanning", not hand back
 # the cached "never scanned" it opened with (a scan writes the index only when
@@ -2538,13 +2563,53 @@ class HttpProxy:
             r = tuple(r)
             self._cache_gen[r] = self._cache_gen.get(r, 0) + 1
         wanted = [list(r) for r in routes]
+        if void_in_flight:
+            # A read sent after this call must not JOIN a coalesced read that set
+            # off before it: the bump stops that answer being cached, not being
+            # shared (review finding 5). Its waiters keep their task; the entry
+            # only stops new callers joining (`_single_flight`'s `_done` checks
+            # the entry is still its own before popping it).
+            for key in [k for k in self._inflight if self._key_route(k) in wanted]:
+                del self._inflight[key]
         dropped = 0
         for key in list(self._cache):
-            try:
-                route = json.loads(key)[0]
-            except Exception:  # noqa: BLE001
-                continue
-            if route in wanted:
+            if self._key_route(key) in wanted:
+                del self._cache[key]
+                dropped += 1
+        return dropped
+
+    @staticmethod
+    def _key_route(key: str) -> Optional[list]:
+        """A cache or in-flight key's route, `[method, path]`, or None."""
+        try:
+            parts = json.loads(key)
+        except Exception:  # noqa: BLE001
+            return None
+        return parts[0] if isinstance(parts, list) and parts else None
+
+    @staticmethod
+    def _key_class(key: str) -> Optional[list]:
+        """A cache key's caller class: its last element when that is the
+        `[admin, primary]` pair `call` appends for a caller, else None (a
+        caller-less key, or one that is not JSON)."""
+        try:
+            parts = json.loads(key)
+        except Exception:  # noqa: BLE001
+            return None
+        last = parts[-1] if isinstance(parts, list) and len(parts) == 5 else None
+        if (isinstance(last, list) and len(last) == 2
+                and all(isinstance(x, bool) for x in last)):
+            return last
+        return None
+
+    def invalidate_classes(self, keep: Callable[[Optional[list]], bool]) -> int:
+        """Drop every cached answer whose caller class (`_key_class`) `keep` does
+        not keep, on every route. No generation is bumped: a read in flight is
+        not voided (Q-135: an lb-bot identity change, `LbProxy._set_available`,
+        drops the non-primary classes' answers only). Returns how many went."""
+        dropped = 0
+        for key in list(self._cache):
+            if not keep(self._key_class(key)):
                 del self._cache[key]
                 dropped += 1
         return dropped
@@ -2620,11 +2685,13 @@ class HttpProxy:
                               if k not in PROXY_NO_CACHE_PARAMS)
         key_parts: list = [route, upstream_path, cache_params, body]
         if self.caller_aware:
-            # The caller's class (admin, primary), never its name: no lb answer
-            # varies by name, and four variants at most per entry (design §6.4).
-            # Every route, so an answer lb-bot shapes by role (fills, Fresh's
-            # artistPlays, the wishlist's addedBy, Scan now's limits) never
-            # crosses roles from the cache or a coalesced call.
+            # The caller's class (admin, primary), never its name: four variants
+            # at most per entry (design §6.4). Every route, so an answer lb-bot
+            # shapes by role (fills, Fresh's artistPlays, Scan now's limits)
+            # never crosses roles from the cache or a coalesced call. An answer
+            # shaped by the NAME (the wishlist: each caller's own `mine`,
+            # `askedAt` and asks) must be a route with `cache: False` and
+            # `coalesce: False`, as `/lb/wishlist` is.
             # A call with no caller (the hub's own, or a suite driving the proxy)
             # keeps the classless key it always had.
             # Every CLIENT request reaches here through `handle`, which sets
@@ -2931,6 +2998,16 @@ def _lb_identity_of(data: bytes) -> bool:
                              and value == 1)
 
 
+_LB_BUILD_MAX = 128
+
+
+def _lb_build_of(data: bytes) -> Optional[str]:
+    """lb-bot's revision from a health body (`build`, B-095), or None: absent
+    (an older lb-bot), not a string, empty or longer than _LB_BUILD_MAX."""
+    value = (_lb_health_body(data) or {}).get("build")
+    return value if isinstance(value, str) and 0 < len(value) <= _LB_BUILD_MAX else None
+
+
 def _lb_code_of(data: bytes) -> Optional[str]:
     """An lb-bot error body's string `code`, or None (not JSON, not an object,
     no string code)."""
@@ -3028,6 +3105,10 @@ class LbProxy(HttpProxy):
         # every device of its space one identical frame per request.
         self._tells: dict[str, asyncio.Task] = {}
         self._told: dict[str, tuple[float, dict]] = {}
+        # lb-bot's revision (health `build`) as last read; _LB_KEEP until a 200
+        # health answer is read. Kept while lb-bot is away, so a deploy (down,
+        # then up with another build) is seen when it comes back (Ruling 20).
+        self._build: Any = _LB_KEEP
 
     @property
     def upstream(self) -> str:
@@ -3099,7 +3180,8 @@ class LbProxy(HttpProxy):
           - a non-primary caller gets 503 lbbot_too_old instead of the answer
             (an older lb-bot answered it as an admin and the primary user);
           - `identity` goes false (an `lb` frame says so), every lb cache entry
-            is dropped and a health read runs at once (`_identity_lost`).
+            of a non-primary class is dropped (Q-135) and a health read runs at
+            once (`_identity_lost`).
         The primary user's answer is served either way, as with any older
         lb-bot. The hub's own 502/504 (`answered` unset: lb-bot never answered)
         proves nothing and is relayed as before; it is never a 200."""
@@ -3131,7 +3213,8 @@ class LbProxy(HttpProxy):
     def _identity_lost(self) -> None:
         """lb-bot answered without `X-Worbus-Identity`: treat it as an older
         lb-bot until a health read says otherwise (R17). `_set_available` drops
-        `identity` (and broadcasts the `lb` frame) and every cached lb answer."""
+        `identity` (and broadcasts the `lb` frame) and every cached lb answer of
+        a non-primary class (Q-135)."""
         if self.identity:
             log("lbbot answered without X-Worbus-Identity: an older lb-bot; signed-in "
                 "users other than the primary user are refused until a health read "
@@ -3239,9 +3322,16 @@ class LbProxy(HttpProxy):
             self._proof_at = -math.inf
         if value and self.identity != old_identity:
             # lb-bot answers and its identity changed (an older lb-bot was swapped
-            # in, or a new one replaced it): nothing cached on either side of the
-            # change is served across it, and a read in flight is not cached.
-            self.invalidate(set(self.routes))
+            # in, or a new one replaced it): no answer cached for a non-primary
+            # class on either side of the change is served across it. The primary
+            # user's and the hub's own (caller-less) answers stay (Q-135): lb-bot
+            # answers them as the primary user whatever its identity, and an
+            # older one was always allowed to serve them. A non-primary read in
+            # flight across the change is not voided here: one answered without
+            # the proof is refused and never cached (`_answer_refusal`,
+            # `_may_cache`), and `refuse_caller` stops new ones while `identity`
+            # is false.
+            self.invalidate_classes(lambda cls: cls is None or cls[1])
         if value and not was and identity is _LB_KEEP:
             # Became available without reading a health body (lb-bot's push,
             # `mark_alive`): read it now rather than at the next 60 s tick, so a
@@ -3283,8 +3373,24 @@ class LbProxy(HttpProxy):
             if identity:
                 self._proof_at = time.monotonic()
             self._note_missing_config(_lb_missing_config_of(data))
+            self._note_build(_lb_build_of(data))
         else:
             self._set_available(False)
+
+    def _note_build(self, build: Optional[str]) -> None:
+        """Ruling 20: a health answer naming another lb-bot revision than the last
+        one (a deploy; an older lb-bot without `build` counts as one too) drops
+        EVERY cached lb answer, the primary user's and the hub's own included, and
+        voids the reads in flight: a new lb-bot may answer in a new shape, and the
+        6 h routes would otherwise keep the old one. An identity change alone drops
+        the non-primary classes' answers only (`_set_available`, Q-135). The first
+        health answer only records the revision."""
+        old, self._build = self._build, build
+        if old is _LB_KEEP or old == build:
+            return
+        dropped = len(self._cache)
+        self.invalidate(set(self.routes))
+        log(f"lbbot revision changed: every cached lb answer dropped ({dropped})")
 
     def _note_missing_config(self, names: Optional[tuple]) -> None:
         """Log lb-bot's `missingConfig` once each time it changes (Worbus P1): a
@@ -6554,8 +6660,8 @@ _LB_NOTIFY_RENAME = {"release_mbid": "releaseMbid", "nd_artist_id": "ndArtistId"
 #
 # The Deezer rows and `/lb/artist/related` join it for that same reason and no
 # other — their *content* is a chart or a similarity list that a fill does not
-# move — and `/lb/wishlist` for the opposite one: a landing is precisely what
-# takes a row OFF it, so the answer the fill falsifies is the whole list.
+# move. (`/lb/wishlist`, which a landing changes too, is not here because it is
+# never cached at all: non-admin asks, Ruling 10.)
 LB_LIBRARY_ROUTES = {
     ("GET", "/lb/artist/discography"),
     ("GET", "/lb/album/lookup"),
@@ -6565,7 +6671,6 @@ LB_LIBRARY_ROUTES = {
     ("GET", "/lb/deezer/editorial"),
     ("GET", "/lb/charts/listenbrainz"),
     ("GET", "/lb/artist/popularity"),
-    ("GET", "/lb/wishlist"),
     ("GET", "/lb/fresh-releases"),
     ("GET", "/lb/status"),
     ("GET", "/lb/overrides"),
@@ -9708,6 +9813,7 @@ class Hub:
         if self._refusal_count(rate_key) >= SIGNIN_REFUSALS_MAX:
             log(f"sign-in for {username[:64]!r} from {remote}: too many refused attempts")
             return 429, {"code": "too_many_attempts"}
+        started = time.monotonic()
         try:
             verdict, user = await asyncio.wait_for(
                 asyncio.to_thread(_nd_check_signin_blocking, username, salt, token),
@@ -9724,6 +9830,17 @@ class Hub:
             return 401, {"code": "navidrome_refused"}
         canonical = user["username"]
         key = _space_key(canonical)
+        # Q-136: Navidrome's id for each account, read now rather than at the next
+        # user refresh (up to USER_REFRESH_SECS away): an account deleted and
+        # re-created under this name has its old space archived and its old
+        # devices signed out HERE (R38, `_note_account_ids`), before this sign-in's
+        # secret is minted, so it starts in a fresh space at once. A read that
+        # fails, or does not fit what is left of SIGNIN_BUDGET_S (Ruling 11),
+        # leaves sign-in as it was: the ids then come from the next refresh.
+        left = SIGNIN_BUDGET_S - SIGNIN_REST_S - (time.monotonic() - started)
+        ids = await self._signin_account_ids(min(SIGNIN_LIST_MAX_S, left))
+        if ids:
+            await self._note_account_ids(ids)
         did = self._device_id_for(key, body.get("deviceId"))
         # A re-sign-in of the same device replaces its old secret (design §7 RACES).
         for h in [h for h, r in self.device_auth.items()
@@ -9734,12 +9851,34 @@ class Hub:
             "user": key, "deviceId": did, "createdAt": int(time.time() * 1000)}
         self.user_flags[key] = {"name": canonical, "admin": user["adminRole"],
                                 "checkedAt": int(time.time() * 1000)}
-        self.space_for(key)   # R16: a name Navidrome just confirmed
+        sp = self.space_for(key)   # R16: a name Navidrome just confirmed
+        if sp.navidrome_id is None and ids.get(key):
+            # A new space learns its account's id now, so a re-creation before the
+            # next refresh is seen by the next sign-in too.
+            sp.navidrome_id = ids[key]
         self._save()
         caller = self.caller_for(key)
         log(f"sign-in: {canonical!r} on device {did[:8]} ({name[:64]!r}, {platform[:32]}); "
             f"admin={caller.admin} primary={caller.primary}; secret length {len(secret)}")
         return 200, {"deviceId": did, "deviceSecret": secret, "user": caller.wire()}
+
+    async def _signin_account_ids(self, budget: float) -> dict[str, str]:
+        """Sign-in's one user-list read (Q-136): {key: Navidrome id} from
+        `_list_users`, given `budget` seconds in all (Ruling 11: what is left of
+        the sign-in's, at most SIGNIN_LIST_MAX_S); {} when there is no time for
+        it, or it is refused, unavailable or slower. It runs outside R10's
+        back-off and the refresh lock: sign-ins are human-paced, so a failing
+        Navidrome costs one attempt per sign-in. Nothing is logged here: a failed
+        read is the ordinary refresh's to report."""
+        if budget < 0.25:
+            return {}
+        try:
+            verdict, _listed = await asyncio.wait_for(self._list_users(), budget)
+        except asyncio.TimeoutError:
+            return {}
+        if verdict not in ("ok", "partial"):
+            return {}
+        return dict(self._listed_ids)
 
     async def signout(self, headers: Any) -> tuple[int, dict]:
         """POST /hub/signout with the device's secret: forget that credential. The
