@@ -234,8 +234,11 @@ ECHO_BACKSTOP = 12.0
 # `playOrder` (W1, decision D1): under shuffle the PLAYING device owns play order.
 # A device with the cap of the same name publishes `shuffle` + `order` with its
 # `setQueue`, and this hub steps that order; see PLAY_ORDER_CAP.
+# `wishlistKind` (gaps asks): the hub forwards the wishlist add's `kind`. An older
+# hub drops it, so a gaps ask would reach lb-bot as an album ask and download a
+# whole album the library already partly owns; without it a client offers no gaps ask.
 HUB_FEATURES = ["cmdEcho", "actAck", "volumeTarget", "sleepTimer", "station",
-                "stationEdits", "playOrder"]
+                "stationEdits", "playOrder", "wishlistKind"]
 # "I publish my play order and adopt yours." Between this hub and a device that
 # says so: its `act:setQueue` carries `shuffle` + `order` (a permutation of that
 # frame's rows, in play order; null when not shuffled), which replace the session's

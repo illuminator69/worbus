@@ -44,6 +44,9 @@ X-Worbus-User it received.
                                               lb-bot; no `kind` sends none (lb-bot
                                               reads "album"); an unlisted key is still
                                               dropped, for an admin and a non-admin
+  test_welcome_features_wishlist_kind         (Ruling 3) `welcome.features` holds
+                                              "wishlistKind": an app offers a gaps ask
+                                              only to a hub that forwards `kind`
   test_gap_answer_carries_rgid                `GET /lb/gap` hands lb-bot's `rgid` on
   test_gap_auto_advertised_to_nonadmin        a non-admin's /lb/status lists
                                               `POST /lb/gap/auto` (the route list is
@@ -428,6 +431,17 @@ async def t_add_kind(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
     return f
 
 
+async def t_welcome_wishlist_kind(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    w = await Sock().hello(h.ws_url, {"id": "w-kind", "name": "K"}, token=TOKEN)
+    try:
+        feats = (w.first("welcome") or {}).get("features")
+        if not isinstance(feats, list) or "wishlistKind" not in feats:
+            return [f"welcome.features lacks \"wishlistKind\": {feats!r}"]
+        return []
+    finally:
+        await w.close()
+
+
 async def t_gap_rgid(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
     st, p = await asyncio.to_thread(_get, h, "/lb/gap?group_id=g1", sec["alice"])
     if st != 200 or not isinstance(p, dict) or p.get("rgid") != "rg-gap-1":
@@ -465,6 +479,7 @@ async def main_async() -> list[str]:
                          ("test_refusals_pass_through", t_passthrough),
                          ("test_decide_route_advertised", t_advertised),
                          ("test_add_passes_kind", t_add_kind),
+                         ("test_welcome_features_wishlist_kind", t_welcome_wishlist_kind),
                          ("test_gap_answer_carries_rgid", t_gap_rgid),
                          ("test_gap_auto_advertised_to_nonadmin", t_gap_auto_advertised)):
             try:
@@ -495,7 +510,7 @@ def main() -> int:
           "nonadmin-decide-forwarded-refusal-flushes-nothing/add-and-withdrawal-flush-attention/"
           "409-and-403-flush-nothing/409-asks_limit-and-503-decide_failed-pass-through/"
           "decide-route-advertised/add-passes-kind-drops-unlisted/gap-rgid-passes/"
-          "gap-auto-advertised-to-nonadmin")
+          "gap-auto-advertised-to-nonadmin/welcome-features-wishlistKind")
     return 0
 
 

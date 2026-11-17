@@ -92,7 +92,7 @@ Client → Hub : { "t":"hello", "auth": { "deviceSecret":"<from §3.3>" },   // 
                              "bridgedBy":"<owning-device-id|absent>" } }
 Hub → Client : { "t":"welcome", "deviceId":"<assigned-uuid>",
                  "features": ["cmdEcho", "actAck", "volumeTarget", "sleepTimer", "station",
-                              "stationEdits"],
+                              "stationEdits", "playOrder", "wishlistKind"],
                  "user": { "name":"bob", "admin":false, "primary":false },  // §3.3
                  "server": { "id":"<32 hex>", "name":"Worbus Server",
                              "publicUrl":"wss://hub.example.org",           // §3.4; optional
@@ -172,7 +172,10 @@ Hub → Client : { "t":"welcome", "deviceId":"<assigned-uuid>",
   act (§5.1). A hub without it ignores the key and sets the **active** device's
   volume, so a client sends `target` only when it finds this. `"sleepTimer"`: the
   hub holds the session's sleep timer (§5.1); one without it answers the act with
-  `bad_action`, and a client keeps its local timer.
+  `bad_action`, and a client keeps its local timer. `"wishlistKind"`: the hub forwards the
+  `kind` of a `POST /lb/wishlist` add (§15 "Gaps asks"). A hub without it drops the
+  key, so a gaps ask would land as an album ask; a client offers no gaps ask unless
+  it finds this.
 - `welcome` is the first frame the hub writes on a connection: no `do` precedes it.
   It is the one reset point of the command echo, for both sides (§5.2).
 - A `hello` for a `device.id` whose previous socket is still open **replaces** that
@@ -1698,7 +1701,9 @@ default; absent means `"album"`) asks for a whole album, `"gaps"` asks for the m
 tracks of an album the library owns incompletely. The hub forwards `kind` and, as
 for every body, drops any key it does not list; it sends no `kind` when the client
 sent none. lb-bot decides the rest: a `"gaps"` add whose `rgid` has no incomplete
-album in the review answers `409 {"code": "no_gaps"}`; approval and the 20-ask limit
+album in the review answers `409 {"code": "no_gaps"}`, and an `"album"` add for an album
+it holds as incomplete answers `409 {"code": "owned_in_part"}` (the app re-reads the
+gap and offers the gaps ask instead); approval and the 20-ask limit
 are as for albums; there is one row per `rgid`, so a `"gaps"` add on an `"album"` row
 turns it into `"gaps"` keeping its askers and state. Each row of `GET /lb/wishlist`
 then carries `kind` (`"album"` on rows from before; an lb-bot without gaps asks sends
