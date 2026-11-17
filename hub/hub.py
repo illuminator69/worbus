@@ -1950,6 +1950,24 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
                   ("transfers", "title")),
         "error_keys": LB_SCREEN_ERROR_KEYS,
     },
+    ("GET", "/lb/clip"): {
+        # Clips, stage A (design §3): is there a 30-second clip of this track, and
+        # which one. Not cached: lb-bot already keeps a find (a day; a miss an
+        # hour) and knows an outage from a miss, so a hub copy adds only
+        # staleness. Documented in PROTOCOL §19.
+        "method": "GET", "path": "/api/clip",
+        "params": ("artist", "title", "album", "durationMs"), "cache": False,
+        "error_keys": LB_SCREEN_ERROR_KEYS,
+    },
+    ("GET", "/lb/clip/audio"): {
+        # The clip's bytes, `audio/mpeg`, about half a megabyte: a whole body under
+        # PROXY_MAX_RESPONSE, passed through as `_proxy_upstream_blocking` read it
+        # and with the upstream's Content-Type. Not cached: the cache is bounded by
+        # entries, not bytes. The route takes an id, never an address.
+        "method": "GET", "path": "/api/clip/audio",
+        "params": ("id",), "cache": False,
+        "error_keys": LB_SCREEN_ERROR_KEYS,
+    },
 }
 
 # The preview sidecar's CONTROL plane, and only that. There is no `/preview/stream`
