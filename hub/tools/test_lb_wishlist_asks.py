@@ -40,6 +40,14 @@ X-Worbus-User it received.
                                               byte for byte, flush nothing, and do not
                                               mark lb-bot down (no `lb` frame)
   test_decide_route_advertised                in /lb/status's `routes`
+  test_add_passes_kind                        (gaps-and-clips H1) an add's `kind` reaches
+                                              lb-bot; no `kind` sends none (lb-bot
+                                              reads "album"); an unlisted key is still
+                                              dropped, for an admin and a non-admin
+  test_gap_answer_carries_rgid                `GET /lb/gap` hands lb-bot's `rgid` on
+  test_gap_auto_advertised_to_nonadmin        a non-admin's /lb/status lists
+                                              `POST /lb/gap/auto` (the route list is
+                                              role-independent)
 
 Exits non-zero on failure.
 """
@@ -128,6 +136,9 @@ class StubLbBot:
                                      "reader": user, "total": 1, "asksWaiting": 1})
                 elif path == "/api/attention":
                     self._send(200, {"counts": {"asks": 1}, "albums": [], "folders": []})
+                elif path.startswith("/api/gaps/") and method == "GET":
+                    self._send(200, {"id": path.rsplit("/", 1)[1], "rgid": "rg-gap-1",
+                                     "tracks": [], "sources": []})
                 elif path == "/api/wishlist" and method == "POST":
                     if (body or {}).get("rgid") == "limit":
                         self._send(409, ASKS_LIMIT)
@@ -392,6 +403,50 @@ async def t_advertised(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
     return []
 
 
+async def t_add_kind(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    f = []
+    for who in ("alice", "owner"):
+        # `kind: "gaps"` goes upstream; `user`, `admin` and `evil` (unlisted) do not.
+        n = _n(lb, "/api/wishlist", "POST")
+        body = {"rgid": "rg-k1", "artist": "A", "title": "T", "kind": "gaps",
+                "evil": "x", "user": "mallory", "admin": True}
+        st, p = await asyncio.to_thread(h.http, "POST", "/lb/wishlist", body, sec[who])
+        sent = lb.calls("/api/wishlist", "POST")[n:]
+        if st != 200:
+            f.append(f"{who}'s gaps add answered {st} {p}")
+        if len(sent) != 1:
+            f.append(f"{who}'s gaps add reached lb-bot {len(sent)} times, not once")
+        elif sent[0]["body"] != {"rgid": "rg-k1", "artist": "A", "title": "T", "kind": "gaps"}:
+            f.append(f"{who}: lb-bot received {sent[0]['body']}, not rgid/artist/title/kind only")
+        # No `kind`: none is invented on the way (lb-bot's default is "album").
+        n = _n(lb, "/api/wishlist", "POST")
+        await asyncio.to_thread(h.http, "POST", "/lb/wishlist",
+                                {"rgid": "rg-k2", "artist": "A", "title": "T"}, sec[who])
+        sent = lb.calls("/api/wishlist", "POST")[n:]
+        if len(sent) != 1 or sent[0]["body"] != {"rgid": "rg-k2", "artist": "A", "title": "T"}:
+            f.append(f"{who}: a kind-less add reached lb-bot as {[s['body'] for s in sent]}")
+    return f
+
+
+async def t_gap_rgid(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    st, p = await asyncio.to_thread(_get, h, "/lb/gap?group_id=g1", sec["alice"])
+    if st != 200 or not isinstance(p, dict) or p.get("rgid") != "rg-gap-1":
+        return [f"alice's /lb/gap answered {st} {p}, without lb-bot's rgid"]
+    return []
+
+
+async def t_gap_auto_advertised(h: HubProc, lb: StubLbBot, sec: dict) -> list[str]:
+    f = []
+    for who in ("alice", "owner"):
+        st, p = await asyncio.to_thread(_get, h, "/lb/status", sec[who])
+        routes = p.get("routes") if isinstance(p, dict) else None
+        if st != 200 or not isinstance(routes, list):
+            f.append(f"{who}'s /lb/status answered {st} {p}")
+        elif not {"POST /lb/gap/auto", "GET /lb/gap", "POST /lb/wishlist"} <= set(routes):
+            f.append(f"{who}'s routes lack the gaps box's: {routes}")
+    return f
+
+
 async def main_async() -> list[str]:
     nd = FakeNavidrome(USERS).start()
     lb = StubLbBot()
@@ -408,7 +463,10 @@ async def main_async() -> list[str]:
                          ("test_decide_forwards_three_keys", t_decide),
                          ("test_writes_flush_attention", t_writes_flush_attention),
                          ("test_refusals_pass_through", t_passthrough),
-                         ("test_decide_route_advertised", t_advertised)):
+                         ("test_decide_route_advertised", t_advertised),
+                         ("test_add_passes_kind", t_add_kind),
+                         ("test_gap_answer_carries_rgid", t_gap_rgid),
+                         ("test_gap_auto_advertised_to_nonadmin", t_gap_auto_advertised)):
             try:
                 got = await fn(h, lb, sec)
             except Exception:  # noqa: BLE001
@@ -436,7 +494,8 @@ def main() -> int:
           "one-admin-class-at-once,callerless)/decide-forwards-three-keys-uncached-flushes-attention/"
           "nonadmin-decide-forwarded-refusal-flushes-nothing/add-and-withdrawal-flush-attention/"
           "409-and-403-flush-nothing/409-asks_limit-and-503-decide_failed-pass-through/"
-          "decide-route-advertised")
+          "decide-route-advertised/add-passes-kind-drops-unlisted/gap-rgid-passes/"
+          "gap-auto-advertised-to-nonadmin")
     return 0
 
 

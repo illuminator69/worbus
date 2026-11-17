@@ -1558,7 +1558,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/deezer/genres` | same | — | 6 h (**not** cleared by `/lb/notify`) |
 | `POST /lb/resolve-link` | same | body `url` | — |
 | `GET /lb/wishlist` | same | — | **never, and never coalesced, for anyone** (every row carries the caller's own `mine`/`askedAt`; a non-admin's list holds their own asks) |
-| `POST /lb/wishlist` | same | `rgid`, `artist`, `title` | — (a non-admin's add is an ask; `409 asks_limit`) |
+| `POST /lb/wishlist` | same | `rgid`, `artist`, `title`, `kind` (`album` default, or `gaps`) | — (a non-admin's add is an ask; `409 asks_limit`) |
 | `POST /lb/wishlist/remove` | same | `rgid` | — (a non-admin withdraws their own ask; `403 not_yours`) |
 | `POST /lb/wishlist/decide` | same | `rgid`, `decision` (`approve`/`decline`), `note` | — (admins; lb-bot answers a non-admin `403 admin_only`) |
 | `GET /lb/artist/lookup` | same | `q` | 60 s |
@@ -1571,7 +1571,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/fills` | `GET /api/fills` | `release_mbids`, `group_ids` (comma-separated, ≤ 32 each) | **never** (fast pool) |
 | `POST /lb/album/cancel` | `POST /api/album/cancel` | `release_mbid` | — (fast pool) |
 | `POST /lb/album/allow-mp3` | `POST /api/gaps/{group_id}/allow-mp3` | `group_id`, `allow` | — |
-| `GET /lb/gap` | `GET /api/gaps/{group_id}` | `group_id`, `sourcePage` | **never** (fast pool) |
+| `GET /lb/gap` | `GET /api/gaps/{group_id}` | `group_id`, `sourcePage` | **never** (fast pool); the answer carries `rgid` |
 | `GET /lb/gap/source-files` | `GET /api/groups/{group_id}/sources/{source_index}/files` | `group_id`, `source_index` | 60 s |
 | `POST /lb/gap/search` | `POST /api/groups/{group_id}/sources` | `group_id`, `force` | — (45 s timeout) |
 | `POST /lb/gap/auto` | `POST /api/gaps/{group_id}/auto` | `group_id` | — |
@@ -1692,6 +1692,23 @@ and answers `403 {"code": "not_yours", …}` on a row that is not `mine`.
 lb-bot sends `/lb/notify {"event": "wishlistChanged"}` (§15.1). An lb-bot without
 asks sends no `state`: a client reads that as `wanted`, `mine` false. A hub without
 `POST /lb/wishlist/decide` in `routes`: a client shows no Approve/Decline.
+
+**Gaps asks (`kind`, 2026-11-17).** `POST /lb/wishlist` takes `kind`: `"album"` (the
+default; absent means `"album"`) asks for a whole album, `"gaps"` asks for the missing
+tracks of an album the library owns incompletely. The hub forwards `kind` and, as
+for every body, drops any key it does not list; it sends no `kind` when the client
+sent none. lb-bot decides the rest: a `"gaps"` add whose `rgid` has no incomplete
+album in the review answers `409 {"code": "no_gaps"}`; approval and the 20-ask limit
+are as for albums; there is one row per `rgid`, so a `"gaps"` add on an `"album"` row
+turns it into `"gaps"` keeping its askers and state. Each row of `GET /lb/wishlist`
+then carries `kind` (`"album"` on rows from before; an lb-bot without gaps asks sends
+none, and a client reads that as `"album"`). A `wanted` `"gaps"` row is filled by the
+sweep through the auto gap fill, and leaves the list (with `wishlistChanged`) when its
+group is complete or no longer incomplete. `GET /lb/gap` carries the group's `rgid`,
+so an app finds the gaps row in the wishlist it already reads. An app that does not
+know `kind` shows a `"gaps"` row as an album row and never decides it as gaps.
+`advertised_routes` is role-independent: a non-admin's `/lb/status` and `welcome.lb`
+list `POST /lb/gap/auto` and the rest of the gaps box.
 
 **`/lb/artist/related` is deliberately not more rows on `/lb/artist/similar`.**
 Deezer is a third similarity source beside ListenBrainz Labs and Last.fm, but the

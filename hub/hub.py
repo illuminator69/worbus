@@ -1801,7 +1801,10 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
     },
     ("POST", "/lb/wishlist"): {
         "method": "POST", "path": "/api/wishlist",
-        "body": ("rgid", "artist", "title"), "cache": False,
+        # `kind` ("album", the default, or "gaps": fill the missing tracks of an
+        # owned album) is lb-bot's to validate; the hub forwards it and drops any
+        # other key, and sends none when the client sent none.
+        "body": ("rgid", "artist", "title", "kind"), "cache": False,
     },
     ("POST", "/lb/wishlist/remove"): {
         "method": "POST", "path": "/api/wishlist/remove",
