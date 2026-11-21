@@ -5,7 +5,8 @@ Clips, stage A (design §3): `GET /lb/clip` and `GET /lb/clip/audio`.
 Serves a stub lb-bot and drives the real `LbProxy.handle`, proving:
 
   - `/lb/clip` reaches `/api/clip` with exactly `artist`, `title`, `album`,
-    `durationMs`, and `/lb/clip/audio` reaches `/api/clip/audio` with exactly
+    `durationMs` and the identity five (`rgid`, `release`, `recording`, `disc`,
+    `position`; only the ones sent), and `/lb/clip/audio` reaches `/api/clip/audio` with exactly
     `id`; an unlisted param is dropped (a forgotten param is silently lost, so
     each listed one is asserted by name);
   - the audio body is byte-identical through the hub (SHA-256 compared; the
@@ -128,6 +129,31 @@ def main() -> int:
         want = {"artist": "A", "title": "T", "album": "L", "durationMs": "1000"}
         if HITS != [("/api/clip", want)]:
             failures.append(f"/lb/clip should reach /api/clip with exactly {want}, got {HITS}")
+
+        # The album and track identity (clips by identity): all five pass, beside
+        # the old four; an unlisted param is still dropped.
+        HITS.clear()
+        status, _h, _b = get(
+            "/lb/clip?artist=A&title=T&album=L&durationMs=1000"
+            "&rgid=11111111-1111-1111-1111-111111111111"
+            "&release=22222222-2222-2222-2222-222222222222"
+            "&recording=33333333-3333-3333-3333-333333333333"
+            "&disc=1&position=7&secret=leak")
+        want9 = {"artist": "A", "title": "T", "album": "L", "durationMs": "1000",
+                 "rgid": "11111111-1111-1111-1111-111111111111",
+                 "release": "22222222-2222-2222-2222-222222222222",
+                 "recording": "33333333-3333-3333-3333-333333333333",
+                 "disc": "1", "position": "7"}
+        if status != 200:
+            failures.append(f"/lb/clip with identity should answer 200, got {status}")
+        if HITS != [("/api/clip", want9)]:
+            failures.append(f"/lb/clip should reach /api/clip with exactly the nine {want9}, got {HITS}")
+
+        # An older app sends only the old four: the hub invents nothing (no empty rgid=).
+        HITS.clear()
+        get("/lb/clip?artist=A&title=T&album=L&durationMs=1000")
+        if HITS != [("/api/clip", want)]:
+            failures.append(f"/lb/clip with the old four should reach lb-bot with only those, got {HITS}")
 
         HITS.clear()
         status, _h, _b = get("/lb/clip/audio?id=dz:1&x=y")

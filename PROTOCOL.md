@@ -1604,7 +1604,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/artist/popularity` | `GET /api/artist/popularity` | `mbid` | 1 h (cleared by `/lb/notify`: lb-bot's `popular` mark depends on what the index holds; §15.8) |
 | `GET /lb/charts/listenbrainz` | `GET /api/charts/listenbrainz` | `range`, `limit` | 10 min; an answer with `ready: false` is never kept (cleared by `/lb/notify`; 45 s timeout; §15.8) |
 | `GET /lb/playlists/missing` | `GET /api/playlists/missing` | — | 60 s (fast pool; cleared like `/lb/attention`: a settling `fill` push and `/lb/notify`; primary user only, §15.8) |
-| `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs` | **never** (§19) |
+| `GET /lb/clip` | `GET /api/clip` | `artist`, `title`, `album`, `durationMs`, `rgid`, `release`, `recording`, `disc`, `position` | **never** (§19) |
 | `GET /lb/clip/audio` | `GET /api/clip/audio` | `id` | **never**; the body is audio bytes, not JSON (§19) |
 
 The hub injects `Authorization: Bearer <HUB_TOKEN>` on every upstream call (above);
@@ -3882,9 +3882,25 @@ host; the hub proxies two routes to it. Both are open to any signed-in user, as
 (and knows an outage from a miss), so a hub copy would only add staleness, and the
 audio is half a megabyte in a cache bounded by entries, not bytes.
 
-**`GET /lb/clip?artist=&title=&album=&durationMs=`** (the only params the hub
-forwards; `album` and `durationMs` are optional, a `durationMs` that is not a whole
-number is ignored by lb-bot)
+**`GET /lb/clip?artist=&title=&album=&durationMs=&rgid=&release=&recording=&disc=&position=`**
+(the only params the hub forwards; all but `artist` and `title` are optional, a
+`durationMs` that is not a whole number is ignored by lb-bot)
+
+The last five identify the album and the track, and all five are optional. The hub
+forwards each one that is present and invents none (no empty `rgid=`), and does not
+check their form: lb-bot ignores a malformed one.
+
+| Param | Identifies | Where an app takes it |
+|---|---|---|
+| `rgid` | the MusicBrainz release group of the album | the not-owned album page's release group; in the gaps box, the gap answer's `rgid` |
+| `release` | the release whose tracklist the app shows | the not-owned album page's release; in the gaps box, the gap answer's `canonicalMbid` |
+| `recording` | the track's MusicBrainz recording | the tracklist row's recording MBID; in the gaps box, the row's `recordingMbid` |
+| `disc`, `position` | the track's place on the release | the tracklist row's disc and position; in the gaps box, the row's `disc` and `position`. Only a tiebreak between two tracks of one title, never an identity |
+
+Why: identity beats names. With them lb-bot uses the Deezer album that MusicBrainz
+itself links and the track's ISRC, and falls back to the name-only search only when
+nothing else can. An older app sends none of the five and an older hub drops them;
+the result either way is today's name lookup, so there is no feature flag.
 
 | Answer | Body |
 |---|---|

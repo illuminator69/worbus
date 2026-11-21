@@ -2026,9 +2026,13 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # Clips, stage A (design §3): is there a 30-second clip of this track, and
         # which one. Not cached: lb-bot already keeps a find (a day; a miss an
         # hour) and knows an outage from a miss, so a hub copy adds only
-        # staleness. Documented in PROTOCOL §19.
+        # staleness. Documented in PROTOCOL §19. The five identity params (the
+        # release group, the release, the recording, the disc and position) are
+        # optional and not validated here: lb-bot ignores a malformed one.
         "method": "GET", "path": "/api/clip",
-        "params": ("artist", "title", "album", "durationMs"), "cache": False,
+        "params": ("artist", "title", "album", "durationMs",
+                   "rgid", "release", "recording", "disc", "position"),
+        "cache": False,
         "error_keys": LB_SCREEN_ERROR_KEYS,
     },
     ("GET", "/lb/clip/audio"): {
