@@ -198,16 +198,18 @@ def static_checks() -> list[str]:
             failures.append(f"{route} params = {spec.get('params')!r}, expected {params!r}")
     # I-006: these two opt out too (tools/test_lb_listening_routes.py asserts why),
     # B-233's progress reads (tools/test_lb_fill_reads_not_coalesced.py), and the
-    # wishlist, shaped by the caller's name (Ruling 10, tools/test_lb_wishlist_asks.py).
+    # wishlist, shaped by the caller's name (Ruling 10, tools/test_lb_wishlist_asks.py),
+    # and the follows read, shaped the same way (tools/test_lb_follows.py).
     LISTENING_NO_COALESCE = (("GET", "/lb/listening/summary"), ("GET", "/lb/listening/unowned"),
-                             ("GET", "/lb/fills"), ("GET", "/lb/gap"), ("GET", "/lb/wishlist"))
+                             ("GET", "/lb/fills"), ("GET", "/lb/gap"), ("GET", "/lb/wishlist"),
+                             ("GET", "/lb/follows"))
     # `coalesce` is a new key and absent must mean today's behaviour everywhere else.
     for table in (hub.LB_ROUTES, hub.SONIC_ROUTES, hub.PREVIEW_ROUTES):
         for route, spec in table.items():
             if route in (changes, keys, *LISTENING_NO_COALESCE):
                 continue
             if "coalesce" in spec:
-                failures.append(f"{route} grew a coalesce key; only the sync routes, the wishlist, "
+                failures.append(f"{route} grew a coalesce key; only the sync routes, the wishlist, the follows read, "
                                 "the listening summary/unowned reads and the fills/gap "
                                 "progress reads opt out")
     for route in (changes, keys, ("POST", "/lb/index")):

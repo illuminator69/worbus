@@ -1820,6 +1820,30 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         "method": "POST", "path": "/api/wishlist/decide",
         "body": ("rgid", "decision", "note"), "cache": False,
     },
+    ("GET", "/lb/follows"): {
+        # Follow an artist (PROTOCOL §15 "Follows"): the caller's own follows, the
+        # releases the watcher recorded for them and the server's adding state.
+        #
+        # Never cached and never coalesced, for anyone: lb-bot shapes the answer by
+        # the caller's NAME (a user's own follows, their own wishlist marks), while
+        # the cache key and the in-flight key carry the class, never the name. It
+        # takes no parameters (a `user` is never forwarded) and answers with one
+        # SQLite read, so it rides the fast pool and does not queue behind a 150 s
+        # source search. Absent from every invalidation set: nothing of it is held.
+        "method": "GET", "path": "/api/follows",
+        "params": (), "cache": False, "coalesce": False,
+    },
+    ("POST", "/lb/follows"): {
+        # Creates a follow, or updates only the keys given. `types` is a list and
+        # is forwarded as sent; lb-bot validates it (400 `bad_types`), the 500
+        # limit (409 `follows_limit`) and the rest; the hub decides nothing.
+        "method": "POST", "path": "/api/follows",
+        "body": ("mbid", "name", "types", "auto"), "cache": False,
+    },
+    ("POST", "/lb/follows/remove"): {
+        "method": "POST", "path": "/api/follows/remove",
+        "body": ("mbid",), "cache": False,
+    },
     ("GET", "/lb/album/sources"): {
         # Ranked slskd folders for a release-group, so a client can show what it is
         # about to download instead of taking lb-bot's top pick on faith. Coverage
@@ -2089,7 +2113,7 @@ PREVIEW_ROUTES: dict[tuple[str, str], dict] = {
 for _fast in (("GET", "/lb/album/status"), ("GET", "/lb/fills"), ("GET", "/lb/gap"),
               ("GET", "/lb/listening/status"), ("GET", "/lb/artist/merge"),
               ("GET", "/lb/attention"), ("GET", "/lb/activity"),
-              ("GET", "/lb/playlists/missing"),
+              ("GET", "/lb/playlists/missing"), ("GET", "/lb/follows"),
               ("POST", "/lb/album/cancel"), ("POST", "/lb/gap/cancel")):
     LB_ROUTES[_fast]["pool"] = "fast"
 # The index mirror's pulls take their own one-slot pool (PROXY_SYNC_INFLIGHT).
@@ -2103,6 +2127,10 @@ for _sync in (("GET", "/lb/index/changes"), ("GET", "/lb/index/keys")):
 for _wish in (("POST", "/lb/wishlist"), ("POST", "/lb/wishlist/remove"),
               ("POST", "/lb/wishlist/decide")):
     LB_ROUTES[_wish]["invalidates"] = {("GET", "/lb/attention")}
+# Follow an artist: lb-bot's Fresh cut keeps every followed artist's rows (whoever
+# follows them), so a follow or an unfollow moves the answer. A 4xx flushes nothing.
+for _fol in (("POST", "/lb/follows"), ("POST", "/lb/follows/remove")):
+    LB_ROUTES[_fol]["invalidates"] = {("GET", "/lb/fresh-releases")}
 LB_ROUTES[("POST", "/lb/artist/release")]["invalidates"] = {("GET", "/lb/artist/discography")}
 # Worbus P1: Scan now. The page's next read must say "scanning", not hand back
 # the cached "never scanned" it opened with (a scan writes the index only when

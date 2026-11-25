@@ -1564,6 +1564,9 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `POST /lb/wishlist` | same | `rgid`, `artist`, `title`, `kind` (`album` default, or `gaps`) | — (a non-admin's add is an ask; `409 asks_limit`) |
 | `POST /lb/wishlist/remove` | same | `rgid` | — (a non-admin withdraws their own ask; `403 not_yours`) |
 | `POST /lb/wishlist/decide` | same | `rgid`, `decision` (`approve`/`decline`), `note` | — (admins; lb-bot answers a non-admin `403 admin_only`) |
+| `GET /lb/follows` | `GET /api/follows` | — | **never, and never coalesced, for anyone** (the caller's own follows and releases; fast pool; §15 "Follows") |
+| `POST /lb/follows` | `POST /api/follows` | `mbid`, `name`, `types` (a list), `auto` | — (a 2xx flushes the cached `/lb/fresh-releases`; `400 bad_mbid`/`bad_types`/`bad_auto`/`nameless`, `409 follows_limit`) |
+| `POST /lb/follows/remove` | `POST /api/follows/remove` | `mbid` | — (a 2xx flushes the cached `/lb/fresh-releases`) |
 | `GET /lb/artist/lookup` | same | `q` | 60 s |
 | `GET /lb/album/lookup` | same | `q` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/meta/artist` | `GET /api/meta/artist` | `mbid`, `name`, `refresh` | 6 h |
@@ -1615,7 +1618,7 @@ fetch or list a peer's files, the retries) answer **409
 that unchanged and caches none of it (§15.7).
 
 **Three slot pools.** Every route above shares `PROXY_MAX_INFLIGHT` (4) upstream slots
-per proxy, first come first served — except the routes marked *fast pool* (six, plus the two polled job routes of §15.5, the two screen reads of §15.6 and `/lb/playlists/missing` of §15.8), which have
+per proxy, first come first served — except the routes marked *fast pool* (six, plus the two polled job routes of §15.5, the two screen reads of §15.6, `/lb/playlists/missing` of §15.8 and `/lb/follows`), which have
 two slots of their own (`PROXY_FAST_INFLIGHT`), and the two marked *sync pool*, which
 have one (`PROXY_SYNC_INFLIGHT`, §15.3). A status poll used to queue behind four `album/sources`
 fan-outs (150 s each) until the handshake deadline dropped its socket with no
@@ -1714,6 +1717,24 @@ so an app finds the gaps row in the wishlist it already reads. An app that does 
 know `kind` shows a `"gaps"` row as an album row and never decides it as gaps.
 `advertised_routes` is role-independent: a non-admin's `/lb/status` and `welcome.lb`
 list `POST /lb/gap/auto` and the rest of the gaps box.
+
+**Follows (follow an artist, 2026-11-25).** `GET /lb/follows` answers the caller's own
+follows, the releases lb-bot's watcher recorded for them (`upcoming`, `out`,
+`waiting`, `added`, `removed`, `owned`) and the server's adding state
+(`autoAddOn`, `autoMeans`, `checkedAt`, `lastError`); lb-bot shapes it by the
+caller's NAME, so the hub neither caches nor coalesces it, for anyone, and it takes
+the fast pool (a SQLite read must not queue behind a source search). `POST
+/lb/follows {mbid, name?, types?, auto?}` creates a follow or updates only the keys
+given and answers that body plus `ok` and `followed`; `POST /lb/follows/remove
+{mbid}` answers it plus `removed`. The hub forwards exactly those keys (`types` as
+the list sent), validates nothing, and relays lb-bot's refusals byte for byte
+(`409 follows_limit`, `400 bad_types`); an older lb-bot's code-less `404` stays a
+`404` and an app shows no Follow control. **Fresh carries no per-user field:** its
+body is the same for a follower and a non-follower of one class, and lb-bot's cut
+keeps every followed artist's rows whoever follows them. An app marks a Fresh row
+followed iff one of its `artistMbids` is in the caller's `follows`, read from
+`GET /lb/follows`. A 2xx follow or unfollow flushes the cached `/lb/fresh-releases`
+(the cut moved); a `4xx` flushes nothing.
 
 **`/lb/artist/related` is deliberately not more rows on `/lb/artist/similar`.**
 Deezer is a third similarity source beside ListenBrainz Labs and Last.fm, but the
