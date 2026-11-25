@@ -56,6 +56,7 @@ USERS = {"owner": (PASSWORDS["owner"], True), "alice": (PASSWORDS["alice"], Fals
          "dave": (PASSWORDS["dave"], True)}
 LIMIT = {"code": "follows_limit", "error": "You follow 500 artists. Unfollow one first."}
 BAD_TYPES = {"code": "bad_types", "error": "Pick Album, EP or Single."}
+OLD_404 = {"error": "stub: no such lb-bot route"}  # not the hub's own "unknown route"
 MBID = "11111111-2222-3333-4444-555555555555"
 
 
@@ -103,7 +104,7 @@ class StubLbBot:
                 elif path == "/api/fresh-releases":
                     self._send(200, {"releases": [], "n": len(stub.calls(path))})
                 elif path.startswith("/api/follows") and stub.old:
-                    self._send(404, {"error": "not found"})
+                    self._send(404, OLD_404)
                 elif path == "/api/follows" and method == "GET":
                     if stub.slow_s:
                         time.sleep(stub.slow_s)
@@ -262,21 +263,26 @@ async def t_not_cached(h, lb, sec):
 
 async def t_flush(h, lb, sec):
     f = []
-    owner = sec["owner"]
+    # The owner (admin, primary) and alice (neither) are two cache classes: both
+    # classes' cached Fresh must go on a 2xx write, and neither on a refusal.
+    classes = (("owner", sec["owner"]), ("alice", sec["alice"]))
     for what, path, body, who, want in (
             ("follow", "/lb/follows", {"mbid": MBID, "name": "A"}, "alice", 200),
             ("unfollow", "/lb/follows/remove", {"mbid": MBID}, "alice", 200),
             ("409 follows_limit", "/lb/follows", {"mbid": "limit", "name": "A"}, "alice", 409),
             ("400 bad_types", "/lb/follows", {"mbid": MBID, "types": ["Remix"]}, "alice", 400)):
-        nf = await _fresh_cached(h, lb, owner)
+        for _c, bearer in classes:
+            await _fresh_cached(h, lb, bearer)
         st, p = await asyncio.to_thread(h.http, "POST", path, body, sec[who])
         if st != want:
             f.append(f"{what} answered {st} {p}, not {want}")
-        await asyncio.to_thread(_get, h, "/lb/fresh-releases?days=30&limit=5", owner)
-        got = _n(lb, "/api/fresh-releases") - nf
-        if got != (1 if want == 200 else 0):
-            f.append(f"after {what} the owner's Fresh made {got} upstream call(s), "
-                     f"not {1 if want == 200 else 0}")
+        for c, bearer in classes:
+            n = _n(lb, "/api/fresh-releases")
+            await asyncio.to_thread(_get, h, "/lb/fresh-releases?days=30&limit=5", bearer)
+            got = _n(lb, "/api/fresh-releases") - n
+            if got != (1 if want == 200 else 0):
+                f.append(f"after {what} {c}'s Fresh made {got} upstream call(s), "
+                         f"not {1 if want == 200 else 0}")
     return f
 
 
@@ -300,15 +306,21 @@ async def t_old_lbbot(h, lb, sec):
     f = []
     lb.old = True
     try:
-        for what, st_p in (
-                ("read", await asyncio.to_thread(_get, h, "/lb/follows", sec["alice"])),
-                ("follow", await asyncio.to_thread(h.http, "POST", "/lb/follows",
-                                                   {"mbid": MBID}, sec["alice"])),
-                ("unfollow", await asyncio.to_thread(h.http, "POST", "/lb/follows/remove",
-                                                     {"mbid": MBID}, sec["alice"]))):
-            st, p = st_p
-            if st != 404 or (isinstance(p, dict) and p.get("code")):
-                f.append(f"an older lb-bot's {what} answered {st} {p}, not a code-less 404")
+        for what, path, method, body in (("read", "/lb/follows", "GET", None),
+                                         ("follow", "/lb/follows", "POST", {"mbid": MBID}),
+                                         ("unfollow", "/lb/follows/remove", "POST", {"mbid": MBID})):
+            up = "/api" + path[3:]
+            n = _n(lb, up, method)
+            if method == "GET":
+                st, p = await asyncio.to_thread(_get, h, path, sec["alice"])
+            else:
+                st, p = await asyncio.to_thread(h.http, "POST", path, body, sec["alice"])
+            if _n(lb, up, method) - n != 1:
+                f.append(f"an older lb-bot's {what} never reached the stub "
+                         f"({_n(lb, up, method) - n} upstream call(s), not 1)")
+            if st != 404 or p != OLD_404:
+                f.append(f"an older lb-bot's {what} answered {st} {p}, not the stub's own "
+                         f"code-less 404 {OLD_404}")
     finally:
         lb.old = False
     return f
