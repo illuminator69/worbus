@@ -1087,8 +1087,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _UPSTREAM_OPENER = urllib.request.build_opener(_NoRedirect)
 
+_REDIRECT_CODES = (301, 302, 303, 307, 308)   # a 300 or 304 is not a redirect to refuse
 REDIRECT_LOG_EVERY = 600.0           # one refusal line per service and origin per 10 minutes
+REDIRECT_LOG_MAX = 256               # entries kept; the origin is the upstream's to choose
 _REDIRECT_LOGGED: dict[tuple[str, str], float] = {}
+_REDIRECT_LOCK = threading.Lock()
 
 
 def _redirect_origin(url: str, location) -> str:
@@ -1115,10 +1118,15 @@ def _note_redirect(service: str, url: str, e: urllib.error.HTTPError) -> None:
     per service and origin per REDIRECT_LOG_EVERY."""
     origin = _redirect_origin(url, e.headers.get("Location") if e.headers else None)
     key, now = (service, origin), time.monotonic()
-    last = _REDIRECT_LOGGED.get(key)
-    if last is not None and now - last < REDIRECT_LOG_EVERY:
-        return
-    _REDIRECT_LOGGED[key] = now
+    with _REDIRECT_LOCK:
+        last = _REDIRECT_LOGGED.get(key)
+        if last is not None and now - last < REDIRECT_LOG_EVERY:
+            return
+        for k in [k for k, t in _REDIRECT_LOGGED.items() if now - t >= REDIRECT_LOG_EVERY]:
+            del _REDIRECT_LOGGED[k]
+        while len(_REDIRECT_LOGGED) >= REDIRECT_LOG_MAX:
+            del _REDIRECT_LOGGED[next(iter(_REDIRECT_LOGGED))]
+        _REDIRECT_LOGGED[key] = now
     log(f"{service} answered HTTP {e.code} pointing to {origin}; the Worbus Server follows "
         f"no redirect, so the service's address must be set to the address it ends at")
 
@@ -1145,7 +1153,7 @@ def _nd_save_play_queue_blocking(ids: list[str], current: Optional[str], positio
         with _UPSTREAM_OPENER.open(url, timeout=8) as r:
             r.read()
     except urllib.error.HTTPError as e:
-        if 300 <= e.code < 400:
+        if e.code in _REDIRECT_CODES:
             _note_redirect("Navidrome", url, e)
         else:
             log("savePlayQueue mirror failed:", e)
@@ -1201,7 +1209,7 @@ def _nd_check_signin_blocking(username: str, salt: str, token: str) -> tuple[str
         with _UPSTREAM_OPENER.open(url, timeout=SIGNIN_ND_TIMEOUT) as r:
             raw = r.read(256 * 1024)
     except urllib.error.HTTPError as e:
-        if 300 <= e.code < 400:
+        if e.code in _REDIRECT_CODES:
             _note_redirect("Navidrome", url, e)     # B-554: the URL's query is never logged
             return "redirect", None
         return "unreachable", None
@@ -1245,7 +1253,7 @@ def _nd_native_blocking(method: str, path: str, body: Optional[dict] = None,
             count = (r.headers.get("X-Total-Count") or "").strip()
             total = int(count) if count.isdigit() else None
     except urllib.error.HTTPError as e:
-        if 300 <= e.code < 400:
+        if e.code in _REDIRECT_CODES:
             _note_redirect("Navidrome", req.full_url, e)
         return {401: "unauthorized", 403: "forbidden", 429: "limited"}.get(
             e.code, "unreachable"), None, None
@@ -2247,7 +2255,7 @@ def _proxy_upstream_blocking(method: str, url: str, body: Optional[bytes],
         req.add_header("Content-Type", "application/json")
     # The caller's identity for lb-bot (X-Worbus-*), set by the proxy for this
     # call (`_UPSTREAM_HEADERS`; `asyncio.to_thread` carries it into this thread).
-    # Values are bytes, put on the wire as they are: http.client would latin-1
+    # Values are bytes, put on the wire as they are: the stdlib client would latin-1
     # encode a str and refuse a non-Latin name (R11).
     for name, value in _UPSTREAM_HEADERS.get().items():
         req.add_header(name, value)
@@ -2276,8 +2284,16 @@ def _proxy_upstream_blocking(method: str, url: str, body: Optional[bytes],
             return (r.status, raw,
                     r.headers.get("Content-Type") or "application/json")
     except urllib.error.HTTPError as e:
-        if 300 <= e.code < 400:
+        if e.code in _REDIRECT_CODES:
+            # I1: a redirect's body can echo the target URL with its query (a
+            # Subsonic t/s, a token), and its headers are another host's. None of
+            # it goes on: a 502 `down`, which the clients already read as "can't
+            # reach", in the hub's own words.
             _note_redirect(label, url, e)
+            return (502, json.dumps({
+                "error": f"{label} answered with a redirect, which the Worbus Server "
+                         "does not follow", "down": True, "redirect": True}).encode(),
+                    "application/json")
         if proof is not None:
             _note_proof(proof, e.headers)
         try:

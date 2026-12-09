@@ -11,7 +11,7 @@ one log line names B's origin and nothing secret (no query, no path).
 
   no_site_follows_a_redirect         B receives nothing, from any site
   outcomes                           signin "redirect", native "unreachable",
-                                     proxy passes 302 and no Location, mirror quiet
+                                     proxy answers its own 502 down+redirect, no body/Location, mirror quiet
   log_names_origin_only              origin yes; t= s= p= u=, the planted secrets, the path no
   log_is_rate_limited                one line per service+origin per 10 minutes
   redirect_origin_pure               scheme://host[:port] only; relative resolves to the asked origin
@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("HUB_TOKEN", "test-token")
@@ -57,10 +58,14 @@ class _Rec(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"{}")
         else:
-            self.send_response(302)
+            self.send_response(getattr(self.server, 'code', 302))
             self.send_header("Location", f"{self.server.target}/elsewhere/secretpath?x=1")
-            self.send_header("Content-Length", "0")
+            body = (f"Found. Redirecting to {self.server.target}/x"
+                    f"?t=PLANTEDT&s=PLANTEDS").encode()
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
     do_GET = do_POST = do_PUT = _do
 
 
@@ -114,8 +119,14 @@ def main() -> int:
         if out[k] != ("unreachable", None, None):
             f.append(f"outcomes: native {k} answered {out[k]!r}")
     for k in ("proxy", "proxy_lb"):
-        if out[k][0] != 302:
-            f.append(f"outcomes: {k} status {out[k][0]}, not 302")
+        if out[k][0] != 502:
+            f.append(f"outcomes: {k} status {out[k][0]}, not 502")
+        body = out[k][1].decode("utf-8", "replace")
+        if '"redirect": true' not in body or '"down": true' not in body:
+            f.append(f"outcomes: {k} body is not the hub's own redirect answer: {body!r}")
+        for bad in ("PLANTEDT", "PLANTEDS", "t=", "s=", "elsewhere"):
+            if bad in body or bad in out[k][2]:
+                f.append(f"echo_body_never_passes: {k} answer holds {bad!r}")
     if b_origin not in text:
         f.append(f"log_names_origin_only: B's origin {b_origin} is not in the log: {text!r}")
     for bad in ("t=", "s=", "p=", "u=", PASS_PLANTED, JWT_PLANTED, BEARER_PLANTED, TOKEN,
@@ -156,9 +167,43 @@ def main() -> int:
                 f.append(f"redirect_origin_pure: {args!r} gave {got!r}, not {want!r}")
 
     src = open(os.path.join(HUB_DIR, "hub.py"), encoding="utf-8").read()
-    n = len(re.findall(r"urllib\.request\.urlopen\(", src))
-    if n:
-        f.append(f"no_bare_urlopen_in_hub_source: {n} urllib.request.urlopen( left in hub.py")
+    # the one opener's definition is the only line allowed to build one
+    rest = "\n".join(ln for ln in src.splitlines()
+                     if not ln.startswith("_UPSTREAM_OPENER = urllib.request.build_opener("))
+    for pat in (r"\burlopen\s*\(", r"import[^\n]*\burlopen\b", r"\bbuild_opener\s*\(",
+                r"\bOpenerDirector\s*\(", r"\binstall_opener\b",
+                r"\bHTTPS?Connection\b", r"\bhttp\.client\b"):
+        n = len(re.findall(pat, rest))
+        if n:
+            f.append(f"no_bare_urlopen_in_hub_source: {n} match(es) of {pat} in hub.py")
+    for m in re.finditer(r"([\w.]+)\.open\(", rest):
+        if m.group(1) not in ("_UPSTREAM_OPENER",) and "urllib" in m.group(1):
+            f.append(f"no_bare_urlopen_in_hub_source: {m.group(0)}")
+
+    # M1/M2/M3: the log table is bounded; a 300 and a 304 are not redirects
+    reset()
+    H._REDIRECT_LOGGED.clear()
+    with contextlib.redirect_stdout(io.StringIO()):
+        for i in range(H.REDIRECT_LOG_MAX + 50):
+            e = urllib.error.HTTPError("http://x/", 302, "Found", {"Location": f"http://h{i}.example/"}, None)
+            H._note_redirect("navidrome", "http://x/", e)
+    if len(H._REDIRECT_LOGGED) > H.REDIRECT_LOG_MAX:
+        f.append(f"log_table_bounded: {len(H._REDIRECT_LOGGED)} entries")
+    A.code = 304
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        st = H._proxy_upstream_blocking("GET", f"{a_url}/rest/x", None, "", 5.0, "navidrome")
+        sg = H._nd_check_signin_blocking("bob", SALT, TOKEN)
+        reset()
+    if "redirect" in buf.getvalue() or st[0] != 304 or sg[0] != "unreachable":
+        f.append(f"only_301_302_303_307_308: a 304 was treated as a redirect: {st[0]} {sg} {buf.getvalue()!r}")
+    A.code = 302
+
+    # M4: the station engine reads that answer as AudioMuse not answering
+    A.code = 302
+    st = H._proxy_upstream_blocking("GET", f"{a_url}/x", None, "", 5.0, "AudioMuse")
+    if H.StationEngine._tier2_verdict(st[0], st[1]) is not False:
+        f.append("station_probe_302_not_healthy: a refused redirect reads as AudioMuse answering")
 
     A.shutdown(); B.shutdown()
     for x in f:
@@ -166,7 +211,7 @@ def main() -> int:
     if f:
         return 1
     print("PASS - no_redirects: no-site-follows/outcomes/log-origin-only/rate-limited/"
-          "origin-pure/no-bare-urlopen")
+          "origin-pure/no-bare-urlopen/echo-body-dropped/log-bounded/304-not-redirect/probe-302-unhealthy")
     return 0
 
 
