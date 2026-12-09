@@ -1068,6 +1068,62 @@ class SleepTimer:
 # --------------------------------------------------------------------------- #
 # Navidrome savePlayQueue mirror (best-effort, optional)
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# B-554: no upstream call follows a redirect
+#
+# Every call the hub makes goes to a service it is configured with (Navidrome,
+# lb-bot, AudioMuse) and carries a secret or the caller's identity: the Subsonic
+# `t`/`s` pair, HUB_ND_PASS's token, a Navidrome JWT, lb-bot's bearer. urllib's
+# default opener follows a 3xx and keeps those headers and the query, so a
+# service behind a proxy that redirects handed another host all of them. One
+# opener, used by every call, never follows: `redirect_request` answers None and
+# urllib raises the 3xx as an HTTPError. A source guard (tools/test_no_redirects.py)
+# fails on any call that bypasses it.
+# --------------------------------------------------------------------------- #
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_UPSTREAM_OPENER = urllib.request.build_opener(_NoRedirect)
+
+REDIRECT_LOG_EVERY = 600.0           # one refusal line per service and origin per 10 minutes
+_REDIRECT_LOGGED: dict[tuple[str, str], float] = {}
+
+
+def _redirect_origin(url: str, location) -> str:
+    """Where a redirect points, as `scheme://host[:port]` (a relative Location
+    resolved against the request's URL; no user, path or query), or "no address" /
+    "an unreadable address". The one thing a log line says of it (lb-bot's rule)."""
+    if not isinstance(location, str) or not location.strip():
+        return "no address"
+    try:
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(url, location.strip()))
+        host = target.hostname or ""
+        port = f":{target.port}" if target.port else ""
+    except ValueError:
+        return "an unreadable address"
+    if not (target.scheme and host):
+        return "an unreadable address"
+    host = f"[{host}]" if ":" in host else host
+    return f"{target.scheme}://{host}{port}"
+
+
+def _note_redirect(service: str, url: str, e: urllib.error.HTTPError) -> None:
+    """Log that `service` answered a 3xx the hub did not follow: the status and the
+    origin it points at, nothing else (never the query, a header or a body), once
+    per service and origin per REDIRECT_LOG_EVERY."""
+    origin = _redirect_origin(url, e.headers.get("Location") if e.headers else None)
+    key, now = (service, origin), time.monotonic()
+    last = _REDIRECT_LOGGED.get(key)
+    if last is not None and now - last < REDIRECT_LOG_EVERY:
+        return
+    _REDIRECT_LOGGED[key] = now
+    log(f"{service} answered HTTP {e.code} pointing to {origin}; the Worbus Server follows "
+        f"no redirect, so the service's address must be set to the address it ends at")
+
+
+
 def _nd_auth_params() -> dict:
     salt = hashlib.md5(os.urandom(16)).hexdigest()[:12]
     token = hashlib.md5((ND_PASS + salt).encode()).hexdigest()
@@ -1086,8 +1142,13 @@ def _nd_save_play_queue_blocking(ids: list[str], current: Optional[str], positio
     query.append(("position", str(int(position_ms))))
     url = f"{NAVIDROME_URL}/rest/savePlayQueue.view?" + urllib.parse.urlencode(query)
     try:
-        with urllib.request.urlopen(url, timeout=8) as r:
+        with _UPSTREAM_OPENER.open(url, timeout=8) as r:
             r.read()
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            _note_redirect("Navidrome", url, e)
+        else:
+            log("savePlayQueue mirror failed:", e)
     except Exception as e:  # noqa: BLE001 — mirror is best-effort
         log("savePlayQueue mirror failed:", e)
 
@@ -1126,6 +1187,7 @@ def _nd_check_signin_blocking(username: str, salt: str, token: str) -> tuple[str
     """Ask the hub's own Navidrome whether `token`/`salt` is `username`'s pair: the
     user's own `getUser`, authenticated as that user (design §6.2; R10: a user may
     read themselves, admin or not). Returns ("ok", {username, adminRole}),
+    ("redirect", None) when Navidrome answered a 3xx, which is not followed (B-554),
     ("refused", None) when Navidrome answered and said no (code 40, 50, any
     `failed`, or a record for somebody else), or ("unreachable", None) when it did
     not answer as Navidrome: refused connection, timeout, a 5xx, a body that is not
@@ -1136,8 +1198,13 @@ def _nd_check_signin_blocking(username: str, salt: str, token: str) -> tuple[str
                                     "s": salt, "v": "1.16.1", "c": "worbus-hub", "f": "json"})
     url = f"{NAVIDROME_URL}/rest/getUser.view?{query}"
     try:
-        with urllib.request.urlopen(url, timeout=SIGNIN_ND_TIMEOUT) as r:
+        with _UPSTREAM_OPENER.open(url, timeout=SIGNIN_ND_TIMEOUT) as r:
             raw = r.read(256 * 1024)
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            _note_redirect("Navidrome", url, e)     # B-554: the URL's query is never logged
+            return "redirect", None
+        return "unreachable", None
     except Exception:  # noqa: BLE001 — refused, reset, timeout, DNS, an HTTP error
         # status (Navidrome answers its refusals 200 with `failed`): not an answer
         return "unreachable", None
@@ -1173,11 +1240,13 @@ def _nd_native_blocking(method: str, path: str, body: Optional[dict] = None,
         req.add_header("x-nd-authorization", f"Bearer {jwt}")
     total: Optional[int] = None
     try:
-        with urllib.request.urlopen(req, timeout=USER_REFRESH_TIMEOUT) as r:
+        with _UPSTREAM_OPENER.open(req, timeout=USER_REFRESH_TIMEOUT) as r:
             raw = r.read(4 * 1024 * 1024)
             count = (r.headers.get("X-Total-Count") or "").strip()
             total = int(count) if count.isdigit() else None
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            _note_redirect("Navidrome", req.full_url, e)
         return {401: "unauthorized", 403: "forbidden", 429: "limited"}.get(
             e.code, "unreachable"), None, None
     except Exception:  # noqa: BLE001 — refused, reset, timeout
@@ -2187,7 +2256,7 @@ def _proxy_upstream_blocking(method: str, url: str, body: Optional[bytes],
     # per call; None when nobody asked).
     proof = _UPSTREAM_PROOF.get()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _UPSTREAM_OPENER.open(req, timeout=timeout) as r:
             if proof is not None:
                 _note_proof(proof, r.headers)
             # One byte past the cap, so "exactly at the limit" and "over it" are
@@ -2207,6 +2276,8 @@ def _proxy_upstream_blocking(method: str, url: str, body: Optional[bytes],
             return (r.status, raw,
                     r.headers.get("Content-Type") or "application/json")
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            _note_redirect(label, url, e)
         if proof is not None:
             _note_proof(proof, e.headers)
         try:
@@ -9858,6 +9929,12 @@ class Hub:
                 SIGNIN_ND_TIMEOUT + 1)
         except asyncio.TimeoutError:
             verdict, user = "unreachable", None
+        if verdict == "redirect":
+            # B-554: the origin it points at is in the log already (`_note_redirect`);
+            # the caller is not signed in, so no address goes into the answer.
+            return 503, {"code": "navidrome_unreachable", "error": (
+                "Navidrome answered with a redirect, which the Worbus Server does not "
+                "follow. The server's admin must set NAVIDROME_URL to the address it ends at.")}
         if verdict == "unreachable":
             log(f"sign-in for {username[:64]!r}: Navidrome did not answer")
             return 503, {"code": "navidrome_unreachable"}
