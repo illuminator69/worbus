@@ -635,6 +635,48 @@ def t_refusal_table() -> list[str]:
     return f
 
 
+async def t_redirect(nd: FakeNavidrome) -> list[str]:
+    """B-554: NAVIDROME_URL behind a service that answers 302 to another host:
+    503 navidrome_unreachable with the redirect text, not counted, and the other
+    host (here `nd`, the fake Navidrome standing in for it) is never asked."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    f = []
+
+    class Redir(BaseHTTPRequestHandler):
+        log_message = lambda *a, **k: None  # noqa: E731
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", nd.url + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    h = HubProc(f"http://127.0.0.1:{srv.server_address[1]}")
+    before = nd.get_user_calls
+    try:
+        await h.up()
+        for _ in range(7):
+            st, p = await h.signin("bob")
+            if st != 503 or p.get("code") != "navidrome_unreachable" \
+                    or "does not follow" not in str(p.get("error", "")) \
+                    or "127.0.0.1" in str(p):
+                f.append(f"redirecting Navidrome: {st} {p}")
+                break
+        if nd.get_user_calls != before:
+            f.append("the redirect target was asked: the hub followed it")
+    finally:
+        h.stop()
+        srv.shutdown()
+    with open(h.log_path, errors="replace") as lg:
+        text = lg.read()
+    if "pointing to http://127.0.0.1:" not in text or PASSWORDS["bob"] in text:
+        f.append("the hub log does not name the origin, or holds a password")
+    return f
+
+
 async def main_async() -> list[str]:
     nd = FakeNavidrome(USERS).start()
     failures: list[str] = []
@@ -669,6 +711,11 @@ async def main_async() -> list[str]:
         except Exception:  # noqa: BLE001
             got = [f"raised:\n{traceback.format_exc()}"]
         failures += [f"test_insecure_mode_accepts_any_token: {x}" for x in got]
+        try:
+            got = await t_redirect(nd)
+        except Exception:  # noqa: BLE001
+            got = [f"raised:\n{traceback.format_exc()}"]
+        failures += [f"test_signin_redirect_is_unreachable_with_text: {x}" for x in got]
     finally:
         h.stop()
         nd.stop()
@@ -697,7 +744,7 @@ def main() -> int:
           "unknown-secret-4005+none-4005+bad-token-4001/secret-decides-id/"
           "cast-id-needs-own-bridgedBy/legacy-token-primary/switch-off-refuses-legacy/"
           "signout-keeps-device/resignin-replaces/sweep-removes-device-auth/"
-          "no-secret-in-state-log-frames/insecure-mode-accepts-any-token/"
+          "no-secret-in-state-log-frames/insecure-mode-accepts-any-token/redirect-not-followed/"
           "rate-limit-table-holds-refusals-only")
     return 0
 

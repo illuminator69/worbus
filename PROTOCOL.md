@@ -249,6 +249,8 @@ POST /hub/signin   {"username","salt","token","deviceId"?,"name","platform","kin
 | 503 | `{"code":"navidrome_unreachable"}` | Navidrome did not answer as Navidrome (refused, timeout, 5xx, not a Subsonic body); **not counted** | "The Worbus Server can't reach its Navidrome right now." |
 | 429 | `{"code":"too_many_attempts"}` | 5 **refused** sign-ins for this (remote address, lower-cased username) in the last 600 s; Navidrome is not asked | "Too many attempts. Try again in a few minutes." |
 
+**A 3xx from Navidrome (B-554).** The hub follows no redirect on any upstream call (Navidrome, lb-bot, AudioMuse): a redirect would carry the sign-in pair, `HUB_ND_PASS`'s token or lb-bot's bearer to another host. At sign-in a 3xx answers `503 navidrome_unreachable` like any unreachable Navidrome (not counted) with one more key, `error`: "Navidrome answered with a redirect, which the Worbus Server does not follow. The server's admin must set NAVIDROME_URL to the address it ends at." Clients map the `code` and may ignore `error`. The hub log gets one line per service and origin per 10 minutes naming the origin the redirect points at (scheme, host, port), never a path, query or header. A proxied lb-bot or AudioMuse call that gets a 3xx passes that status and body through, never its `Location`.
+
 An older hub answers `405` (a POST outside its proxies) or `404`: on 404, 405, or a
 reply that is not this route's JSON, a client falls back to the token field.
 
