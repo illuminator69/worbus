@@ -1554,7 +1554,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/album/releases` | same | `rgid` | 6 h |
 | `GET /lb/album/tracklist` | same | `release_mbid`, `album_ids`, `group_id` | 6 h |
 | `GET /lb/album/similar` | same | `artist_mbid`, `artist_name`, `rgid`, `limit` | 6 h |
-| `GET /lb/artist/similar` | same | `mbid`, `name`, `limit` | 60 s |
+| `GET /lb/artist/similar` | same | `mbid`, `name`, `limit`, `images` | 60 s |
 | `GET /lb/artist/related` | same | `mbid`, `name`, `limit` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/deezer/chart` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
 | `GET /lb/deezer/editorial` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
@@ -1567,7 +1567,8 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/follows` | `GET /api/follows` | — | **never, and never coalesced, for anyone** (the caller's own follows and releases; fast pool; §15 "Follows") |
 | `POST /lb/follows` | `POST /api/follows` | `mbid`, `name`, `types` (a list), `auto` | — (a 2xx flushes the cached `/lb/fresh-releases`; `400 bad_mbid`/`bad_types`/`bad_auto`/`nameless`, `409 follows_limit`) |
 | `POST /lb/follows/remove` | `POST /api/follows/remove` | `mbid` | — (a 2xx flushes the cached `/lb/fresh-releases`) |
-| `GET /lb/artist/lookup` | same | `q` | 60 s |
+| `GET /lb/artist/lookup` | same | `q`, `images` | 60 s |
+| `GET /lb/artist/pictures` | `GET /api/artist/pictures` | `names` (newline-joined, at most 20) | 6 h (**not** cleared by `/lb/notify`; a picture does not move when a fill lands; `partial: true` answers are re-asked by the client) |
 | `GET /lb/album/lookup` | same | `q` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/meta/artist` | `GET /api/meta/artist` | `mbid`, `name`, `refresh` | 6 h |
 | `GET /lb/meta/album` | `GET /api/meta/album` | `rgid`, `release_mbid`, `refresh` | 6 h (carries `findIt`, §15.7) |

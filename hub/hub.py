@@ -1659,8 +1659,21 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # in your library" section that routes to the existing `mb:<mbid>`
         # external artist page. Short TTL, not PROXY_CACHE_TTL_LONG: the answer
         # is a search ranking, not an entity.
+        #
+        # `images` (search-browse H1) asks lb-bot to add a Deezer `imageUrl` to
+        # each candidate; opt-in upstream, so the key is part of the cache key.
         "method": "GET", "path": "/api/artist/lookup",
-        "params": ("q",), "cache": True, "timeout": PROXY_SLOW_TIMEOUT,
+        "params": ("q", "images"), "cache": True, "timeout": PROXY_SLOW_TIMEOUT,
+    },
+    ("GET", "/lb/artist/pictures"): {
+        # Deezer photos for artists Navidrome has no picture of, asked by exact
+        # name (`names`, newline-joined, at most 20; lb-bot answers 400 past
+        # that). A picture does not change when a fill lands, so this is cached
+        # six hours and is NOT in LB_LIBRARY_ROUTES. A partial answer
+        # (`partial: true`) is cached like any other; the client re-asks.
+        "method": "GET", "path": "/api/artist/pictures",
+        "params": ("names",), "cache": True, "ttl": PROXY_CACHE_TTL_LONG,
+        "timeout": PROXY_SLOW_TIMEOUT,
     },
     ("GET", "/lb/artist/similar"): {
         # "Fans also like", including the artists you do NOT own — the Discover
@@ -1676,7 +1689,7 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # of the answer that moves. The hub's job on this route is just to
         # collapse two clients asking at once.
         "method": "GET", "path": "/api/artist/similar",
-        "params": ("mbid", "name", "limit"), "cache": True,
+        "params": ("mbid", "name", "limit", "images"), "cache": True,
         "timeout": PROXY_SLOW_TIMEOUT,
     },
     ("GET", "/lb/artist/related"): {
