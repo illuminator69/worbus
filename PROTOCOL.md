@@ -1568,7 +1568,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `POST /lb/follows` | `POST /api/follows` | `mbid`, `name`, `types` (a list), `auto` | — (a 2xx flushes the cached `/lb/fresh-releases`; `400 bad_mbid`/`bad_types`/`bad_auto`/`nameless`, `409 follows_limit`) |
 | `POST /lb/follows/remove` | `POST /api/follows/remove` | `mbid` | — (a 2xx flushes the cached `/lb/fresh-releases`) |
 | `GET /lb/artist/lookup` | same | `q`, `images` | 60 s |
-| `GET /lb/artist/pictures` | `GET /api/artist/pictures` | `names` (newline-joined, at most 20) | 6 h (**not** cleared by `/lb/notify`; a picture does not move when a fill lands; `partial: true` answers are re-asked by the client) |
+| `GET /lb/artist/pictures` | `GET /api/artist/pictures` | `names` (newline-joined, at most 20) | 6 h (**not** cleared by `/lb/notify`; a picture does not move when a fill lands; an answer with `partial: true` is **not** cached, so a re-ask of the same list reaches lb-bot) |
 | `GET /lb/album/lookup` | same | `q` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/meta/artist` | `GET /api/meta/artist` | `mbid`, `name`, `refresh` | 6 h |
 | `GET /lb/meta/album` | `GET /api/meta/album` | `rgid`, `release_mbid`, `refresh` | 6 h (carries `findIt`, §15.7) |

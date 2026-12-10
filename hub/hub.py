@@ -1222,6 +1222,8 @@ def _nd_native_blocking(method: str, path: str, body: Optional[dict] = None,
 #                answers are read but not cached (HttpProxy._fresh_until)
 #     live_while_scanning: (lb-bot) an answer whose `scan.state` is `running` is
 #                kept only LB_SCAN_RUNNING_TTL (LbProxy._cache_ttl)
+#     skip_partial: (lb-bot) an answer whose JSON body says `"partial": true` is
+#                not cached (LbProxy._cache_ttl), so a re-ask reaches lb-bot
 #     coalesce: False opts a GET out of sharing an identical in-flight call;
 #                absent means it shares one (see HttpProxy.call)
 #     fallback:  an upstream path retried once when `path` answers 404 — an
@@ -1670,10 +1672,11 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # name (`names`, newline-joined, at most 20; lb-bot answers 400 past
         # that). A picture does not change when a fill lands, so this is cached
         # six hours and is NOT in LB_LIBRARY_ROUTES. A partial answer
-        # (`partial: true`) is cached like any other; the client re-asks.
+        # (`partial: true`) is NOT cached (`skip_partial`): the client's re-ask of
+        # the same list must reach lb-bot, whose own cache completes it.
         "method": "GET", "path": "/api/artist/pictures",
         "params": ("names",), "cache": True, "ttl": PROXY_CACHE_TTL_LONG,
-        "timeout": PROXY_SLOW_TIMEOUT,
+        "timeout": PROXY_SLOW_TIMEOUT, "skip_partial": True,
     },
     ("GET", "/lb/artist/similar"): {
         # "Fans also like", including the artists you do NOT own — the Discover
@@ -3482,6 +3485,13 @@ class LbProxy(HttpProxy):
             except Exception:  # noqa: BLE001 — not JSON: cache as before
                 payload = None
             if isinstance(payload, dict) and payload.get("ready") is False:
+                return None
+        if ttl is not None and spec.get("skip_partial") and b'"partial"' in data:
+            try:
+                payload = json.loads(data)
+            except Exception:  # noqa: BLE001 — not JSON: cache as before
+                payload = None
+            if isinstance(payload, dict) and payload.get("partial") is True:
                 return None
         if (ttl is None or not spec.get("live_while_scanning")
                 or b'"running"' not in data):

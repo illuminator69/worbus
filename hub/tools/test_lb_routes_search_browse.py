@@ -14,6 +14,9 @@ bearer that records every query string.
                                    different list makes another
   test_pictures_502_passes_through upstream 502 reaches the client as 502 and is
                                    not cached (the next call goes upstream again)
+  test_partial_pictures_not_cached a `partial: true` answer: two identical calls make two
+                                   upstream calls; a complete one makes one
+  test_images_is_part_of_the_cache_key  similar with images=1 and without: two upstream calls
   test_pictures_spec               in process: 6 h TTL, slow timeout, cached, and
                                    not in LB_LIBRARY_ROUTES
 
@@ -44,6 +47,7 @@ NAMES = "Tyler, The Creator\nBjörk"
 class StubLbBot:
     def __init__(self) -> None:
         self.fail_pictures = False
+        self.partial = False
         self.seen: list[dict] = []
         self.lock = threading.Lock()
         stub = self
@@ -74,7 +78,7 @@ class StubLbBot:
                 elif path == "/api/artist/pictures" and stub.fail_pictures:
                     self._send(502, {"error": "deezer down", "retryable": True})
                 elif path == "/api/artist/pictures":
-                    self._send(200, {"pictures": {}, "partial": False})
+                    self._send(200, {"pictures": {}, "partial": stub.partial})
                 elif path in ("/api/artist/similar", "/api/artist/lookup"):
                     self._send(200, {"artists": [], "candidates": []})
                 else:
@@ -175,6 +179,40 @@ async def t_502(h, lb, bearer):
     return f
 
 
+async def t_partial(h, lb, bearer):
+    f = []
+    for partial, want in ((True, 2), (False, 1)):
+        lb.partial = partial
+        try:
+            q = f"/lb/artist/pictures?names=Slow{partial}%0AList"
+            n = len(lb.calls("/api/artist/pictures"))
+            for _ in range(2):
+                st, p = await asyncio.to_thread(_get, h, q, bearer)
+                if st != 200 or p.get("partial") is not partial:
+                    f.append(f"partial={partial}: answered {st} {p}")
+            got = len(lb.calls("/api/artist/pictures")[n:])
+            if got != want:
+                f.append(f"two identical calls with partial={partial} made {got} upstream "
+                         f"call(s), not {want}")
+        finally:
+            lb.partial = False
+    return f
+
+
+async def t_images_key(h, lb, bearer):
+    f = []
+    n = len(lb.calls("/api/artist/similar"))
+    for q in ("/lb/artist/similar?name=KeyTest&images=1", "/lb/artist/similar?name=KeyTest"):
+        await asyncio.to_thread(_get, h, q, bearer)
+    sent = lb.calls("/api/artist/similar")[n:]
+    if len(sent) != 2:
+        f.append(f"images=1 and no images made {len(sent)} upstream call(s), not 2 "
+                 "(one cache entry for both)")
+    elif [("images" in x["params"]) for x in sent] != [True, False]:
+        f.append(f"upstream saw {[x['query'] for x in sent]}")
+    return f
+
+
 def t_spec() -> list[str]:
     os.environ.setdefault("HUB_TOKEN", "test-token")
     import hub  # noqa: PLC0415
@@ -205,7 +243,9 @@ async def main_async() -> list[str]:
         for name, fn in (("test_similar_forwards_images", t_similar),
                          ("test_lookup_forwards_images", t_lookup),
                          ("test_pictures_routed_and_cached", t_pictures),
-                         ("test_pictures_502_passes_through", t_502)):
+                         ("test_pictures_502_passes_through", t_502),
+                         ("test_partial_pictures_not_cached", t_partial),
+                         ("test_images_is_part_of_the_cache_key", t_images_key)):
             try:
                 got = await fn(h, lb, bearer)
             except Exception:  # noqa: BLE001
@@ -231,7 +271,7 @@ def main() -> int:
         return 1
     print("PASS - lb routes search-browse: similar-and-lookup-forward-images/"
           "pictures-routed-names-intact-cached-6h/502-passes-and-is-not-cached/"
-          "spec-not-in-library-routes")
+          "partial-not-cached/images-in-cache-key/spec-not-in-library-routes")
     return 0
 
 
