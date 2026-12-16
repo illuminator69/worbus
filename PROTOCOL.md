@@ -1863,7 +1863,9 @@ unstripped, as for every route: an error body (a failed fetch is a 400 whose
 `reason` — which stays verbatim, because "103 peers offered 2,047 files, but none
 in FLAC, OPUS" is the evidence and paraphrasing it loses the answer — a failed
 fill carries `failureKind` (`no_source` | `format_rejected` | `transfer_failed` |
-`placement_failed` | `mb_unavailable`), `retryable` and `attempts`. All three are
+`placement_failed` | `mb_unavailable` | `filed_elsewhere`; lb-bot may add kinds, the hub
+forwards the value as a string without checking it, and a client shows its generic
+failure line for a kind it does not know), `retryable` and `attempts`. All three are
 present and falsey on anything that has not failed, so a client reads them
 unconditionally. `retryable` means *a plain Retry is worth offering*: it is
 deliberately **false** for a format rejection that MP3 would fix, because
@@ -2243,7 +2245,7 @@ ledger outcomes are `running`, `done`, `failed`, `needsPick`, `cancelled`,
 | done (`verified`) | In your library | — | — | Open album · Dismiss |
 | done (`placed` + `verifyGaveUp`) | Added — Navidrome hasn't indexed it yet | — | — | Open album · Dismiss |
 | failed · `needs_match` | Downloaded, but needs sorting out in lb-bot | `reason` | — | Dismiss |
-| failed, by `failureKind` | `no_source` → Nobody is sharing this one · `format_rejected` → No copy in an allowed format · `transfer_failed` → The download itself failed · `placement_failed` → Downloaded, but couldn't be filed into the library · `mb_unavailable` → Downloaded — MusicBrainz wouldn't answer, so it couldn't be tagged · else → Couldn't get this one | `reason` verbatim · "Tried {n} times" when n > 1 · "Retrying automatically in {N}s" while `retryAt` is ahead · one explanatory line (below) | — | per the rules below · Dismiss |
+| failed, by `failureKind` | `no_source` → Nobody is sharing this one · `format_rejected` → No copy in an allowed format · `transfer_failed` → The download itself failed · `placement_failed` → Downloaded, but couldn't be filed into the library · `filed_elsewhere` → Filed as a different album (the downloaded folder was filed into the library as another album; the request is still open; `reason` is the detail line) · `mb_unavailable` → Downloaded — MusicBrainz wouldn't answer, so it couldn't be tagged · else → Couldn't get this one | `reason` verbatim · "Tried {n} times" when n > 1 · "Retrying automatically in {N}s" while `retryAt` is ahead · one explanatory line (below) | — | per the rules below · Dismiss |
 | cancelled | Cancelled | — | — | Open album · Dismiss |
 | gaveUp | Stopped tracking this one | the reason ("lb-bot no longer knows this download" / "No progress for 20 minutes") | — | Open album · Dismiss |
 | needsPick (gap) | Waiting for you to pick a source | "Open the album to pick a source." | — | Dismiss |

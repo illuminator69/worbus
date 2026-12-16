@@ -144,6 +144,18 @@ async def run() -> list[str]:
     await push({"kind": "wishlist", "key": "rg-9", "state": "landed"})
     if [f.get("kind") for f in fake.frames] != ["gap", "wishlist"]:
         failures.append(f"gap/wishlist kinds not relayed: {fake.frames}")
+    # B-574 (contract C2): a failureKind the hub has never heard of, and its reason, pass
+    # through unchanged; the hub does not check the value (lb-bot may add kinds).
+    fake.frames.clear()
+    sentence = "Filed as a different album: Other Record (2019)"
+    await push({"kind": "album", "key": "rg-2", "state": "failed", "retryable": True,
+                "failureKind": "filed_elsewhere", "reason": sentence})
+    await push({"kind": "album", "key": "rg-3", "state": "failed",
+                "failureKind": "some_future_kind", "reason": "x"})
+    got = [(f.get("failureKind"), f.get("reason"), f.get("retryable")) for f in fake.frames]
+    if got != [("filed_elsewhere", sentence, True), ("some_future_kind", "x", None)]:
+        failures.append(f"fill_unknown_kind_passes: {got}")
+
     status, _h, _b = await push({"kind": "library", "key": "x"})
     if status != 400:
         failures.append(f"unknown kind should be 400, got {status}")
@@ -179,7 +191,7 @@ def main() -> int:
         print(f"FAIL - {f}")
     if failures:
         return 1
-    print("PASS - lb fill: no library flush on progress/sources dropped on terminal/frame typed and bounded/bad pushes refused")
+    print("PASS - lb fill: unknown failureKind passes/no library flush on progress/sources dropped on terminal/frame typed and bounded/bad pushes refused")
     return 0
 
 
