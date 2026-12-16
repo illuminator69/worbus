@@ -35,8 +35,11 @@ import asyncio
 import json
 import os
 import subprocess
+import socket
 import sys
 import tempfile
+import time
+import urllib.request
 
 from test_edits import TOKEN, Client, _free_port, unlink_state
 
@@ -47,11 +50,45 @@ def mix(client, mid):
     return next((m for m in client.mixes if m["id"] == mid), None)
 
 
-def spawn(port, state):
+def spawn(port, state, timeout=20.0):
+    """Start a hub and return it once it answers: its health port and its socket port both
+    accept (B-462: a fixed sleep raced the start-up, which takes seconds on a loaded machine)."""
+    hport = _free_port()
     env = {**_inherited_env(), "HUB_TOKEN": TOKEN, "HUB_PORT": str(port),
            "HUB_MIRROR_PLAYQUEUE": "false", "HUB_STATE": state,
-           "HUB_HOST": "127.0.0.1", "HUB_HEALTH_PORT": str(_free_port())}
-    return subprocess.Popen([sys.executable, "hub.py"], env=env, cwd=HUB_DIR)
+           "HUB_HOST": "127.0.0.1", "HUB_HEALTH_PORT": str(hport)}
+    proc = subprocess.Popen([sys.executable, "hub.py"], env=env, cwd=HUB_DIR)
+    deadline = time.monotonic() + timeout
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError(f"the hub exited with {proc.returncode} before it answered")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{hport}/", timeout=1):
+                pass
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return proc
+        except OSError:
+            if time.monotonic() > deadline:
+                stop(proc)
+                raise RuntimeError(f"the hub did not answer within {timeout} s")
+            time.sleep(0.1)
+
+
+async def until(cond, timeout=20.0):
+    """Wait for `cond()` to be truthy (returns it; falsy after the deadline, so the caller's
+    assertion fails with its own message). Replaces fixed sleeps after an act (B-462)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        got = cond()
+        if got or time.monotonic() > deadline:
+            return got
+        await asyncio.sleep(0.02)
+
+
+async def join(client, url):
+    """Connect and wait for the welcome (the device list is filled by it)."""
+    await client.connect(url)
+    await until(lambda: client.online)
 
 
 def stop(hub):
@@ -69,17 +106,16 @@ async def test_crud_and_touch():
     url = f"ws://127.0.0.1:{port}"
     hub = spawn(port, state)
     try:
-        await asyncio.sleep(1.2)
         a = Client("Phone", device_id="phone")
         b = Client("Desk", device_id="desk", caps=["controller"])
-        await a.connect(url)
-        await b.connect(url)
+        await join(a, url)
+        await join(b, url)
 
         # ----- 1. create mints an id and reaches the OTHER device ----------- #
         await a.act(action="saveMix", name="Late Night", kind="adaptive",
                     seedId="song-1", seedName="Nightcall",
                     moodCharacter="SteadyVibes", count=40)
-        await asyncio.sleep(0.4)
+        await until(lambda: len(b.mixes) == 1)
         if len(b.mixes) != 1:
             failures.append(f"the create did not reach the other device: {b.mixes}")
             return failures
@@ -100,7 +136,7 @@ async def test_crud_and_touch():
         # ----- 2. update in place, keeping createdAt ----------------------- #
         await b.act(action="saveMix", id=mid, name="Late Night", kind="adaptive",
                     seedId="song-1", moodCharacter="SteadyVibes", count=80)
-        await asyncio.sleep(0.4)
+        await until(lambda: (mix(a, mid) or {}).get("count") == 80)
         if len(a.mixes) != 1:
             failures.append(f"a save with an id minted a second row: {a.mixes}")
         rec = mix(a, mid) or {}
@@ -116,7 +152,7 @@ async def test_crud_and_touch():
         updated_before = rec.get("updatedAt")
         await asyncio.sleep(0.05)
         await a.act(action="touchMix", id=mid)
-        await asyncio.sleep(0.4)
+        await until(lambda: (mix(b, mid) or {}).get("lastPlayedAt"))
         rec = mix(b, mid) or {}
         if not rec.get("lastPlayedAt"):
             failures.append("touchMix did not record lastPlayedAt")
@@ -128,13 +164,13 @@ async def test_crud_and_touch():
 
         # ----- 3. rename, and an unknown rename is an ERROR ---------------- #
         await b.act(action="renameMix", id=mid, name="  Very Late Night  ")
-        await asyncio.sleep(0.4)
+        await until(lambda: (mix(a, mid) or {}).get("name") == "Very Late Night")
         if (mix(a, mid) or {}).get("name") != "Very Late Night":
             failures.append(
                 f"rename did not apply/trim: {(mix(a, mid) or {}).get('name')!r}")
         b.errors.clear()
         await b.act(action="renameMix", id="mx_nope", name="X")
-        await asyncio.sleep(0.4)
+        await until(lambda: any(e.get("code") == "unknown_mix" for e in b.errors))
         if not any(e.get("code") == "unknown_mix" for e in b.errors):
             failures.append(
                 "renaming an unknown mix was silent — the client has already "
@@ -145,7 +181,7 @@ async def test_crud_and_touch():
         b.errors.clear()
         await b.act(action="saveMix", name="", kind="similar")
         await b.act(action="saveMix", name="Nameless Kind", kind="telepathy")
-        await asyncio.sleep(0.4)
+        await until(lambda: len([e for e in b.errors if e.get("code") == "bad_mix"]) >= 2)
         if len(a.mixes) != 1:
             failures.append(f"a malformed recipe was stored: {a.mixes}")
         if len([e for e in b.errors if e.get("code") == "bad_mix"]) != 2:
@@ -156,7 +192,7 @@ async def test_crud_and_touch():
 
         # ----- 3b. delete ------------------------------------------------- #
         await a.act(action="deleteMix", id=mid)
-        await asyncio.sleep(0.4)
+        await until(lambda: not b.mixes)
         if b.mixes:
             failures.append(f"deleteMix left the recipe behind: {b.mixes}")
     finally:
@@ -174,16 +210,15 @@ async def test_cap_and_persistence():
     cap = hubmod.MIXES_MAX
     hub = spawn(port, state)
     try:
-        await asyncio.sleep(1.2)
         c = Client("Ctl", device_id="ctl", caps=["controller"])
-        await c.connect(url)
+        await join(c, url)
 
         # ----- 6. the cap evicts the oldest updatedAt ---------------------- #
         for i in range(cap + 3):
             await c.act(action="saveMix", name=f"Mix {i}", kind="genre",
                         seedId=f"g{i}", count=25)
             await asyncio.sleep(0.02)
-        await asyncio.sleep(0.8)
+        await until(lambda: f"Mix {cap + 2}" in {m["name"] for m in c.mixes})
         if len(c.mixes) != cap:
             failures.append(f"the cap did not hold: {len(c.mixes)} != {cap}")
         names = {m["name"] for m in c.mixes}
@@ -196,7 +231,8 @@ async def test_cap_and_persistence():
         # ----- 7. ...and they survive a restart ---------------------------- #
         await c.act(action="saveMix", name="Survivor", kind="artist",
                     seedId="artist-1", seedName="Band", count=60)
-        await asyncio.sleep(0.6)
+        await until(lambda: "Survivor" in {m["name"] for m in c.mixes})
+        await until(lambda: "Survivor" in open(state, encoding="utf-8").read())
     finally:
         stop(hub)
 
@@ -207,9 +243,8 @@ async def test_cap_and_persistence():
 
     hub = spawn(port, state)
     try:
-        await asyncio.sleep(1.2)
         c2 = Client("Ctl2", device_id="ctl2", caps=["controller"])
-        await c2.connect(url)
+        await join(c2, url)
         if len(c2.mixes) != cap:
             failures.append(
                 f"a reload lost recipes: {len(c2.mixes)} != {cap}")
@@ -233,14 +268,13 @@ async def test_cap_and_persistence():
                    "savedQueues": [], "devices": []}, f)
     hub = spawn(port, legacy)
     try:
-        await asyncio.sleep(1.2)
         c3 = Client("Ctl3", device_id="ctl3", caps=["controller"])
-        await c3.connect(url)
+        await join(c3, url)
         if c3.mixes != []:
             failures.append(
                 f"a pre-mixes state.json did not load cleanly: {c3.mixes}")
         await c3.act(action="saveMix", name="After", kind="similar", seedId="s1")
-        await asyncio.sleep(0.5)
+        await until(lambda: len(c3.mixes) == 1)
         if len(c3.mixes) != 1:
             failures.append("a mix could not be added to a pre-mixes state file")
     finally:
@@ -257,9 +291,8 @@ async def test_custom_radio_fields():
     state = tempfile.NamedTemporaryFile(suffix=".json", delete=False).name
     hub = spawn(port, state)
     try:
-        await asyncio.sleep(1.2)
         c = Client("Ctl", device_id="ctl", caps=["controller"])
-        await c.connect(f"ws://127.0.0.1:{port}")
+        await join(c, f"ws://127.0.0.1:{port}")
         nine = [f"ar-{i}" for i in range(9)]
         await c.act(action="saveMix", id="mx_custom", name="A, B, C", kind="artist",
                     seedId="ar-0", seedIds=nine[:2] + [7, None, "", "x" * 129, "ar-1"]
@@ -271,7 +304,7 @@ async def test_custom_radio_fields():
                     seedId="ar-0", seedIds="ar-0", variety="x")
         await c.act(action="saveMix", id="mx_plain", name="Plain", kind="artist",
                     seedId="ar-5", moodCharacter="EchoMatch")
-        await asyncio.sleep(0.5)
+        await until(lambda: mix(c, "mx_plain") and mix(c, "mx_bad_mood"))
         rec, bad, plain = mix(c, "mx_custom"), mix(c, "mx_bad_v"), mix(c, "mx_plain")
         if rec is None or rec.get("seedIds") != nine[:8] or rec.get("variety") != "high":
             failures.append(f"seedIds/variety did not survive: {rec}")
@@ -287,7 +320,7 @@ async def test_custom_radio_fields():
                 or plain.get("character") != "close":
             failures.append(f"a recipe without the new fields changed: {plain}")
         await c.act(action="renameMix", id="mx_custom", name="Evening radio")
-        await asyncio.sleep(0.4)
+        await until(lambda: (mix(c, "mx_custom") or {}).get("name") == "Evening radio")
         rec = mix(c, "mx_custom")
         if rec is None or rec.get("name") != "Evening radio" \
                 or rec.get("seedIds") != nine[:8] or rec.get("variety") != "high" \

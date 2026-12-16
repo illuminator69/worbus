@@ -46,9 +46,14 @@ sys.path.insert(0, HERE)
 
 import hub as hubmod  # noqa: E402
 
-DELAY = 0.6          # one CLAP search
-BUDGET = 0.3         # STATION_BUDGET_S while the cases run
-FAST = 0.8           # an answer inside the budget must come in under this
+# B-462: these were 0.6 / 0.3 / 0.8 s and a loaded machine (eight busy loops) held a request
+# 1.57 s past a 0.3 s budget. The deadline is the behaviour under test and the hub reads the
+# real clock, so the numbers are scaled up 10/3: a request that ignores the budget still
+# waits for four serial searches (8 s) against FAST (2.7 s), and a starved machine now has
+# 1.7 s of slack instead of 0.5 s.
+DELAY = 2.0          # one CLAP search
+BUDGET = 1.0         # STATION_BUDGET_S while the cases run
+FAST = 2.7           # an answer inside the budget must come in under this
 
 CLAP_ROWS = [{"item_id": f"M{i:03d}", "title": f"Mood Song {i}", "author": f"Artist {i}"}
              for i in range(40)]
@@ -169,7 +174,9 @@ async def case_plain_start_not_blocked(failures, fake):
         st = station(f"held{n}", mood_filter="relax")
         eng.stations[st.id] = st
         held.append(asyncio.ensure_future(eng.next({"stationId": st.id, "after": 0})))
-    await asyncio.sleep(0.05)
+    end = time.monotonic() + 10.0      # until both nexts hold their slots (no fixed wait)
+    while eng._computing._value != 0 and time.monotonic() < end:
+        await asyncio.sleep(0.02)
     if eng._computing._value != 0:
         failures.append(f"plain_start_not_blocked: the two nexts do not hold the slots "
                         f"({eng._computing._value} free) - the case does not reproduce")
@@ -277,10 +284,10 @@ async def case_failure(failures, fake):
 async def case_late_landing(failures, fake):
     """A list that lands with almost none of the budget left is not served as a thin
     station: `start` answers 409 mood_unavailable + building (the list is in memory for
-    the next ask). MOOD_LATE_S is shortened to 0.2 s of the 0.3 s budget; four serial
-    searches of 0.05 s land the list at about 0.2 s, i.e. with 0.1 s left."""
-    hubmod.MOOD_LATE_S = 0.2
-    fake.delay = 0.05
+    the next ask). MOOD_LATE_S is shortened to two thirds of the budget; four serial
+    searches of a sixth of it land the list at about two thirds, i.e. with a third left."""
+    hubmod.MOOD_LATE_S = BUDGET * 2 / 3
+    fake.delay = BUDGET / 6
     for key, extra in (("mood", {"mood": "relax"}), ("moodFilter", {"moodFilter": "relax"})):
         hub, eng, svc = make_engine()
         res, took = await timed(eng.start(start_body(**extra)))

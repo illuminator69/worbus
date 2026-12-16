@@ -1361,13 +1361,25 @@ async def inprocess_checks(failures):
     tmpdir = tempfile.mkdtemp(prefix="station-inproc-")
     hubmod.STATE_PATH = os.path.join(tmpdir, "state.json")
     try:
-        # 1: the seed parser does no per-id work on an oversized list.
-        t0 = time.monotonic()
-        r = hubmod.StationEngine._parse_seed({"kind": "tracks",
-                                             "ids": [f"x{i}" for i in range(42_000)]})
-        if r is not None or time.monotonic() - t0 > 0.02:
-            failures.append(f"_parse_seed on 42,000 ids: {r} in "
-                            f"{(time.monotonic() - t0) * 1000:.1f} ms")
+        # 1: the seed parser does no per-id work on an oversized list. B-462: this was a
+        # 20 ms stopwatch, which measured the machine; the property is that no id is
+        # touched, so the list says so itself when it is iterated or indexed.
+        class _Untouchable(list):
+            touched = 0
+
+            def __iter__(self):
+                type(self).touched += 1
+                return super().__iter__()
+
+            def __getitem__(self, i):
+                type(self).touched += 1
+                return super().__getitem__(i)
+
+        big = _Untouchable(f"x{i}" for i in range(42_000))
+        r = hubmod.StationEngine._parse_seed({"kind": "tracks", "ids": big})
+        if r is not None or _Untouchable.touched:
+            failures.append(f"_parse_seed on 42,000 ids: {r}, the list was touched "
+                            f"{_Untouchable.touched} time(s) (the length check must come first)")
 
         # 2: what an answer says about AudioMuse.
         v = hubmod.StationEngine._tier2_verdict

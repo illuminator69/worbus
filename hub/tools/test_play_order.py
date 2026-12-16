@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 import websockets
@@ -49,7 +50,41 @@ def rows(prefix, n):
             for i in range(n)]
 
 
+def wait_hub_up(port: int, hport: int, proc, timeout: float = 20.0) -> None:
+    """B-462: a hub subprocess is ready when its health port answers and its socket port
+    accepts, not after a fixed sleep (importing it takes seconds on a loaded machine).
+    Fails after `timeout`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError(f"the hub exited with {proc.returncode} before it answered")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{hport}/", timeout=1):
+                pass
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"the hub's health port {hport} did not answer in {timeout} s")
+            time.sleep(0.1)
+
+
+async def until(cond, what: str, timeout: float = 20.0):
+    """Wait for `cond()` to be truthy and return it; the deadline is generous, the
+    assertion on what it found stays with the caller (B-462)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        got = cond()
+        if got:
+            return got
+        if time.monotonic() > deadline:
+            return got
+        await asyncio.sleep(0.02)
+
+
 class Client:
+    live: list = []
+
     def __init__(self, name, caps):
         self.name = name
         self.device_id = name.lower()
@@ -59,16 +94,38 @@ class Client:
         self.session = {}
         self.dos = []
         self.index = 0
+        self.url = None
+        self.pongs = 0
+        Client.live.append(self)
+
+    def is_open(self) -> bool:
+        return self.ws is not None and self.ws.state.name == "OPEN"
+
+    async def sync(self, timeout=20.0):
+        """A round trip on this socket: when the pong is back, every frame the hub sent
+        here before it has been handled (one socket is in order). Replaces the fixed
+        sleeps that raced the hub under load (B-462)."""
+        if not self.is_open():
+            return
+        want = self.pongs + 1
+        await self.ws.send(json.dumps({"t": "ping"}))
+        await until(lambda: self.pongs >= want or not self.is_open(), "pong", timeout)
+
+    async def settle(self):
+        """Every live client on the same hub has handled what the hub sent so far."""
+        await asyncio.gather(*(c.sync() for c in Client.live if c.url == self.url))
 
     async def connect(self, url=None):
-        self.ws = await websockets.connect(url or URL)
+        self.url = url or URL
+        self.ws = await websockets.connect(self.url)
         await self.ws.send(json.dumps({
             "t": "hello", "token": TOKEN,
             "device": {"id": self.device_id, "name": self.name,
                        "platform": "test", "caps": self.caps},
         }))
         asyncio.create_task(self._loop())
-        await asyncio.sleep(0.25)
+        await until(lambda: self.welcome, "welcome")
+        await self.settle()
 
     async def _loop(self):
         try:
@@ -80,6 +137,8 @@ class Client:
                     self.session = msg.get("session", {})
                 elif t == "session":
                     self.session = msg
+                elif t == "pong":
+                    self.pongs += 1
                 elif t == "do":
                     self.dos.append(msg)
                     cmd = msg.get("cmd")
@@ -98,12 +157,12 @@ class Client:
         if kw.get("action") == "setQueue":
             self.index = kw.get("index", 0)   # it plays what it publishes
         await self.ws.send(json.dumps({"t": "act", **kw}))
-        await asyncio.sleep(0.25)
+        await self.settle()
 
     async def report(self, **kw):
         self.index = kw.get("index", self.index)
         await self.ws.send(json.dumps({"t": "report", **kw}))
-        await asyncio.sleep(0.25)
+        await self.settle()
 
     def last(self, cmd):
         return next((d for d in reversed(self.dos) if d.get("cmd") == cmd), None)
@@ -231,7 +290,7 @@ async def review_cases(failures):
         with urllib.request.urlopen(f"http://127.0.0.1:{hport}/", timeout=3) as r:
             return json.loads(r.read()).get("badOrders")
     try:
-        await asyncio.sleep(1.2)
+        wait_hub_up(port, hport, hub)
         d = Client("Rev-D", CAP)
         c = Client("Rev-C", ["controller"])
         await d.connect(url)
@@ -373,7 +432,7 @@ async def main():
                            cwd=os.path.join(os.path.dirname(__file__), ".."))
     failures: list[str] = []
     try:
-        await asyncio.sleep(1.2)
+        wait_hub_up(PORT, HEALTH_PORT, hub)
         d = Client("Dev-D", CAP)
         e = Client("Dev-E", CAP)
         c = Client("Ctl-C", ["controller"])
@@ -484,8 +543,10 @@ async def main():
         pub = [5, 2, 0, 4, 1, 3]
         await d.act(action="setQueue", tracks=qb, index=2, play=True,
                     shuffle=True, order=pub)
+        e.clear()
         await c.act(action="transfer", target="dev-e", play=True)
-        await asyncio.sleep(0.4)
+        await until(lambda: e.last("load"), "E's load")
+        await c.settle()
         ld = e.last("load")
         if not ld or ld.get("shuffle") is not True or ld.get("order") != pub \
                 or ld.get("index") != 2:
@@ -508,7 +569,8 @@ async def main():
 
         # --- orphaned session: the hub keeps and steps the order; takeover gets it -
         await e.ws.close()
-        await asyncio.sleep(0.4)
+        await until(lambda: c.session.get("activeDeviceId") is None, "E's disconnect")
+        await c.settle()
         if c.session.get("activeDeviceId") is not None:
             failures.append("orphan: E's disconnect left an active device")
         await c.act(action="next")
@@ -523,8 +585,10 @@ async def main():
                             f"order={(ld or {}).get('order')!r}; expected True, {prop}")
 
         # --- back-compat: a device without the cap gets today's frames -----------
+        o.clear()
         await c.act(action="transfer", target="old-o", play=True)
-        await asyncio.sleep(0.4)
+        await until(lambda: o.last("load"), "O's load")
+        await c.settle()
         ld = o.last("load")
         if not ld or set(ld) != {"t", "cmd", "transferId", "timeoutMs", "tracks",
                                  "index", "positionMs", "play"}:
