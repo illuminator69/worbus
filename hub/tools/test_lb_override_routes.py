@@ -55,6 +55,8 @@ FIND_IT = [{"service": "spotify", "kind": "confirmed", "url": "https://open.spot
             "url": "https://bandcamp.com/search?q=A%20B&item_type=a"}]
 META_ALBUM = {"found": True, "rgid": "rg1", "links": [], "findIt": FIND_IT}
 DOWNLOADS_OFF = {"code": "downloads_off", "error": "Downloading is not set up on this server."}
+# B-440 (contract C2): lb-bot's 409 when the library already holds the album.
+DL_OWNED: list[dict | None] = [None]
 DOWNLOADS_OFF_PATHS = ("/api/album/sources", "/api/album/download", "/api/groups/g1/sources",
                        "/api/gaps/g1/auto", "/api/gaps/g1/fetch",
                        "/api/groups/g1/sources/0/files")
@@ -102,6 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(status, out)
         elif self.path == "/api/artist/discography":
             self._send(200, {"ok": True, "task_id": "t-scan"})
+        elif self.path == "/api/album/download" and DL_OWNED[0] is not None:
+            self._send(409, DL_OWNED[0])
         elif self.path in DOWNLOADS_OFF_PATHS:
             self._send(409, DOWNLOADS_OFF)
         else:
@@ -354,6 +358,13 @@ def main() -> int:
                                     f"{status} {body[:120]!r}")
                 if not HITS:
                     failures.append(f"{method} {route}: the 409 was answered from the cache")
+        # B-440 (C2): the owned / owned_in_part 409 passes unchanged, code and error.
+        for code in ("owned", "owned_in_part"):
+            DL_OWNED[0] = {"ok": False, "code": code, "error": f"You already have this album ({code})."}
+            status, _h, body = post("/lb/album/download", {"rgid": "rg1", "release_mbid": "m1"})
+            if status != 409 or json.loads(body) != DL_OWNED[0]:
+                failures.append(f"album/download's 409 {code} came back as {status} {body[:120]!r}")
+        DL_OWNED[0] = None
 
         # --- a refused POST must NOT evict (nothing changed) ----------------
         NEXT_POST[0] = (409, {"error": "busy", "code": "busy"})

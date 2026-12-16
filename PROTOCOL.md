@@ -1618,7 +1618,9 @@ nothing else, and never the client's own headers. The routes that start, need or
 steer a download (`album/sources`, `album/download`, the `gap` actions that search,
 fetch or list a peer's files, the retries) answer **409
 `{"code": "downloads_off", …}`** on an lb-bot with downloading off; the hub relays
-that unchanged and caches none of it (§15.7).
+that unchanged and caches none of it (§15.7). `POST /lb/album/download` may also answer
+**409 `{"ok": false, "code": "owned" | "owned_in_part", "error": "…"}`** when the library already holds
+the album in whole or in part; the hub relays it unchanged, and a client shows `error` whatever the code.
 
 **Three slot pools.** Every route above shares `PROXY_MAX_INFLIGHT` (4) upstream slots
 per proxy, first come first served — except the routes marked *fast pool* (six, plus the two polled job routes of §15.5, the two screen reads of §15.6, `/lb/playlists/missing` of §15.8 and `/lb/follows`), which have
