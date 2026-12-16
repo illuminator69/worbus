@@ -929,10 +929,11 @@ def t_trim_cut_unclosed_quote() -> list[str]:
     import worbus_redact
     f: list[str] = []
     for text in ("ok password='hunter tw", "ok {'password': 'hunter tw", "a b token = 'one two th",
-                 "x key='a \\' b c"):
+                 "x key='a \\' b c", 'ok password="hunter tw', 'ok {\'password\': "hunter tw',
+                 'ok {"password": "hunter tw', 'ok {"password": "ab\\"cd ef', 'x token = "one two th'):
         kept, tail = wl._trim_cut(text)
         out = worbus_redact.redact(kept)
-        if "hunter" in out or "one" in out or "'a" in out:
+        if "hunter" in out or "one" in out or "'a" in out or "ab" in out or "cd" in out:
             f.append(f"{text!r}: kept {kept!r}, which redacts to {out!r}")
         if kept + tail != text:
             f.append(f"{text!r}: kept + tail is not the text")
@@ -942,6 +943,22 @@ def t_trim_cut_unclosed_quote() -> list[str]:
     kept, _ = wl._trim_cut("name='bob smith' and more")
     if kept != "name='bob smith' and ":
         f.append(f"a non-sensitive quote was trimmed: {kept!r}")
+    kept, _ = wl._trim_cut('ok password="done" next wor')
+    if kept != 'ok password="done" next ':
+        f.append(f"a closed double quote was trimmed: {kept!r}")
+    return f
+
+
+def t_trim_cut_linear() -> list[str]:
+    """The open-quote trim stays linear on adversarial 64 KB and 200,000-character lines."""
+    f: list[str] = []
+    for label, text in (("key=\"", 'key="' * 40000), ("escaped quotes", 'password="' + '\\"' * 100000),
+                        ("quoted names", '"password": "' * 15000), ("single", "key='" * 40000)):
+        t0 = time.perf_counter()
+        wl._trim_cut(text)
+        took = time.perf_counter() - t0
+        if took > 1.0:
+            f.append(f"{label}: {took:.2f} s on {len(text)} characters")
     return f
 
 
@@ -1002,6 +1019,7 @@ TESTS = (
     ("stop_request_takes_no_lock", t_stop_request_takes_no_lock),
     ("long_line_relayed", t_long_line_relayed),
     ("trim_cut_unclosed_quote", t_trim_cut_unclosed_quote),
+    ("trim_cut_linear", t_trim_cut_linear),
 )
 
 

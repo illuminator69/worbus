@@ -387,25 +387,26 @@ class Supervisor:
                 child.reader.join(2)
 
 
-# A sensitive field whose single-quoted value is still open at the end of the text:
-# `password='hunter tw`, `{'token': 'a b`. Rule v3 leaves an unclosed quote alone, and the
-# word-wise trim above stops after `hunter `, so the field is dropped from its name on.
+# A sensitive field whose quoted value (single or double quote) is still open at the end of
+# the text: `password='hunter tw`, `password="hunter tw`, `{'token': "a b`, `"password": "a\"b c`.
+# Rule v3 leaves an unclosed quote alone, and the word-wise trim above stops after `hunter `,
+# so the field is dropped from its name on.
 # Linear: a candidate starts only at the start of a name run, and a value run stops at
-# the first quote, so no two candidates scan the same text.
-_OPEN_SQ = re.compile(
-    r"(?<![A-Za-z0-9_.\-'])(?:'(?P<q>" + _NAME + r")'[ \t]*:[ \t]*|(?P<b>" + _NAME + r")[ \t]*[:=][ \t]*)"
-    r"'(?:[^'\\\r\n]|\\[^\r\n])*\\?\Z", re.A | re.I)
+# the first unescaped quote of its own kind, so no two candidates scan the same text.
+_OPEN_Q = re.compile(
+    r"(?<![A-Za-z0-9_.\-'\"])(?:(?P<nq>['\"])(?P<q>" + _NAME + r")(?P=nq)[ \t]*:[ \t]*|(?P<b>" + _NAME + r")[ \t]*[:=][ \t]*)"
+    r"(?:'(?:[^'\\\r\n]|\\[^\r\n])*\\?\Z|\"(?:[^\"\\\r\n]|\\[^\r\n])*\\?\Z)", re.A | re.I)
 
 
 def _trim_cut(text: str) -> tuple[str, str]:
     """A line cut at the cap may end inside a credential (`https://bob:hun`,
     `"password":"hun`), which no rule then recognises: drop that last unfinished
     piece, back to a space or one of `"',;&`. A sensitive field with an unclosed
-    single-quoted value is dropped from its name on (B-438). Returns (kept, dropped)."""
+    quoted value is dropped from its name on (B-438). Returns (kept, dropped)."""
     k = len(text)
     while k > 0 and not (text[k - 1].isspace() or text[k - 1] in _CUT_KEEPS):
         k -= 1
-    m = _OPEN_SQ.search(text, 0, k)
+    m = _OPEN_Q.search(text, 0, k)
     if m is not None:
         k = m.start()
     return text[:k], text[k:]
