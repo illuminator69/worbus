@@ -923,6 +923,28 @@ def t_long_line_relayed() -> list[str]:
 LONG_LINE_TOOK: list[float] = []
 
 
+def t_trim_cut_unclosed_quote() -> list[str]:
+    """B-438: rule v3 leaves an unclosed single quote alone, so a line cut at the cap inside
+    `password='hunter two…` must be trimmed back to before the name, not to the space."""
+    import worbus_redact
+    f: list[str] = []
+    for text in ("ok password='hunter tw", "ok {'password': 'hunter tw", "a b token = 'one two th",
+                 "x key='a \\' b c"):
+        kept, tail = wl._trim_cut(text)
+        out = worbus_redact.redact(kept)
+        if "hunter" in out or "one" in out or "'a" in out:
+            f.append(f"{text!r}: kept {kept!r}, which redacts to {out!r}")
+        if kept + tail != text:
+            f.append(f"{text!r}: kept + tail is not the text")
+    kept, _ = wl._trim_cut("ok password='done' next wor")
+    if kept != "ok password='done' next ":
+        f.append(f"a closed quote was trimmed: {kept!r}")
+    kept, _ = wl._trim_cut("name='bob smith' and more")
+    if kept != "name='bob smith' and ":
+        f.append(f"a non-sensitive quote was trimmed: {kept!r}")
+    return f
+
+
 def t_stop_request_takes_no_lock() -> list[str]:
     """SIGTERM's handler runs on the main thread, maybe while that thread is inside the
     supervisor's own stop (the fifth crash). Simulated: one thread holds every lock the
@@ -979,6 +1001,7 @@ TESTS = (
     ("write_error_keeps_draining", t_write_error_keeps_draining),
     ("stop_request_takes_no_lock", t_stop_request_takes_no_lock),
     ("long_line_relayed", t_long_line_relayed),
+    ("trim_cut_unclosed_quote", t_trim_cut_unclosed_quote),
 )
 
 

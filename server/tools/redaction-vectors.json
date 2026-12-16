@@ -1,6 +1,6 @@
 {
  "mark": "[removed]",
- "rule": "See RULE.md beside this file. Apply in order: (a) quoted JSON fields, (b) unquoted name=value / name: value fields, (c) bare 'bearer <cred>', (d) Subsonic u/t/s/p query parameters, (e) userinfo in a URL. Sensitive field name = contains (case-insensitive) password, secret, token, apikey, key or authorization.",
+ "rule": "Rule v3 (2026-12-16, B-438). ASCII classes: whitespace is space, tab, CR, LF, FF, VT; a word character is [A-Za-z0-9_]; names match ASCII case-insensitively. Apply in order: (a') a sensitive field inside escaped JSON, (a) a quoted field, the name and the value each in double or single quotes, (b) an unquoted name with = or : and a value in double quotes, in single quotes, or bare (a bare value ends at whitespace), (c) bare 'bearer <cred>', (d) Subsonic u/t/s/p query parameters, (e) userinfo in a URL: a password with no whitespace as in v2, or one that holds spaces (1 to 64 characters, none of / @ \" CR LF) unless the user starts with [ or the password starts with 1 to 5 digits and a non-word character (a port). Sensitive field name = contains password, secret, token, apikey, key or authorization. A redacted value keeps its quotes.",
  "cases": [
   {
    "name": "subsonic_params",
@@ -136,6 +136,111 @@
    "name": "plain_url",
    "input": "https://hub.example.org:4790/hub/info?format=json",
    "output": "https://hub.example.org:4790/hub/info?format=json"
+  },
+  {
+   "name": "sq_field_eq",
+   "input": "login password='hunter2' ok",
+   "output": "login password='[removed]' ok"
+  },
+  {
+   "name": "sq_repr_dict",
+   "input": "settings {'user': 'bob', 'password': 'hunter two', 'port': 4533}",
+   "output": "settings {'user': 'bob', 'password': '[removed]', 'port': 4533}"
+  },
+  {
+   "name": "sq_repr_dq_value",
+   "input": "cfg {'api_key': \"it's-a-key\", 'x': 1}",
+   "output": "cfg {'api_key': \"[removed]\", 'x': 1}"
+  },
+  {
+   "name": "sq_escaped_quote",
+   "input": "token='a\\'b c' next=1",
+   "output": "token='[removed]' next=1"
+  },
+  {
+   "name": "dq_name_sq_value",
+   "input": "{\"token\": 'abc def'}",
+   "output": "{\"token\": '[removed]'}"
+  },
+  {
+   "name": "sq_empty_value",
+   "input": "password='' user=bob",
+   "output": "password='[removed]' user=bob"
+  },
+  {
+   "name": "sq_open_value_untouched",
+   "input": "note: the key 'abc is not closed",
+   "output": "note: the key 'abc is not closed"
+  },
+  {
+   "name": "sq_none_untouched",
+   "input": "{'password': None, 'user': 'bob'}",
+   "output": "{'password': None, 'user': 'bob'}"
+  },
+  {
+   "name": "sq_prose_untouched",
+   "input": "the key 'abc' is fine, don't worry",
+   "output": "the key 'abc' is fine, don't worry"
+  },
+  {
+   "name": "sq_argv_list",
+   "input": "run ['--password=hunter2', '--user=bob']",
+   "output": "run ['--password=[removed]', '--user=bob']"
+  },
+  {
+   "name": "sq_command_repr",
+   "input": "Command '['mount','-o','password=s3cret']' failed",
+   "output": "Command '['mount','-o','password=[removed]']' failed"
+  },
+  {
+   "name": "unquoted_value_ends_at_space",
+   "input": "password: hunter two",
+   "output": "password: [removed] two"
+  },
+  {
+   "name": "unquoted_nbsp_is_not_a_space",
+   "input": "password: hunter2\u00a0two next",
+   "output": "password: [removed] next"
+  },
+  {
+   "name": "name_is_ascii_only",
+   "input": "pas\u017fword='abc' stays",
+   "output": "pas\u017fword='abc' stays"
+  },
+  {
+   "name": "userinfo_space",
+   "input": "GET https://bob:pa ss@host.example/rest/ping",
+   "output": "GET https://[removed]@host.example/rest/ping"
+  },
+  {
+   "name": "userinfo_digits_password",
+   "input": "GET https://bob:12345@host.example/rest/ping",
+   "output": "GET https://[removed]@host.example/rest/ping"
+  },
+  {
+   "name": "userinfo_port_then_email_untouched",
+   "input": "connect http://nd.example.org:4533 for bob@example.org",
+   "output": "connect http://nd.example.org:4533 for bob@example.org"
+  },
+  {
+   "name": "userinfo_port_dot_then_email_untouched",
+   "input": "Retrying http://nd:4533. Contact bob@example.org",
+   "output": "Retrying http://nd:4533. Contact bob@example.org"
+  },
+  {
+   "name": "userinfo_port_comma_then_email_untouched",
+   "input": "listening on http://0.0.0.0:8899, owner admin@example.org",
+   "output": "listening on http://0.0.0.0:8899, owner admin@example.org"
+  },
+  {
+   "name": "userinfo_ipv6_then_email_untouched",
+   "input": "listening on http://[::1]:8899 owner admin@example.org",
+   "output": "listening on http://[::1]:8899 owner admin@example.org"
+  },
+  {
+   "name": "userinfo_scheme_after_non_ascii",
+   "input": "nota:\u00e9https://bob:pw@h.example/x",
+   "output": "nota:\u00e9https://[removed]@h.example/x"
   }
  ]
 }

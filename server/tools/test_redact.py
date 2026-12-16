@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
 Worbus P4, lane H fix round (ruling R17): `server/worbus_redact.py`, the launcher's copy
-of the shared redaction rule v2 (Navic's and Feishin's are the other two).
+of the shared redaction rule v3 (Navic's and Feishin's are the other two).
 
   vectors_exact      every case of `redaction-vectors.json` (beside this file, copied
-                     verbatim from the round's contract, 27 cases): redact(input) == output
+                     byte for byte from the round's contract, 48 cases): redact(input) == output
   idempotent         redacting an output again changes nothing
   lbbot_nd_error     lb-bot's `Navidrome error: {e}` line for a refused connection (the
                      form `requests` prints, review I1): u, t and s are gone
   same_as_reference  (fix round 2, R18) 30 000 seeded random lines built from the rule's
                      own tricky pieces, plus 20 000 URL-shaped ones: the linear-time rule
-                     gives exactly what the reference regexes (redact_ref.py's, copied
-                     below) give
+                     gives exactly what the reference regexes (written
+                     in this file from the contract, naive spellings) give
   linear_1mb         (fix round 2, R18) 1 MB lines of each adversarial shape (dotted and
                      dashed words, `a.b.c-`, runs of `key`, a `"key…`/`\"key…` start, a long
                      `x://aaaa…`, all of them mixed, with real secrets at the end): each is
@@ -43,8 +43,8 @@ def t_vectors_exact() -> list[str]:
     if VECTORS.get("mark") != wr.MARK:
         f.append(f"mark {wr.MARK!r}, the contract says {VECTORS.get('mark')!r}")
     cases = VECTORS["cases"]
-    if len(cases) != 27:
-        f.append(f"{len(cases)} vectors, expected the contract's 27")
+    if len(cases) != 48:
+        f.append(f"{len(cases)} vectors, expected the contract's 48")
     for c in cases:
         got = wr.redact(c["input"])
         if got != c["output"]:
@@ -68,25 +68,38 @@ def t_lbbot_nd_error() -> list[str]:
     return f
 
 
-# redact_ref.py's patterns, verbatim: the behaviour the linear-time module must keep.
+# The naive spelling of rule v3 (a name as `[name chars]* W [name chars]*`, rule (e) as one
+# regex), written from the contract, not from the module: the behaviour the linear-time
+# module must keep. Quadratic on adversarial lines, which is why it only sees short ones.
 _M = "[removed]"
+_WS = r"[ \t\r\n\f\v]"
 _W = r"(?:password|secret|token|apikey|key|authorization)"
 _NAME = r"[A-Za-z0-9_.\-]*" + _W + r"[A-Za-z0-9_.\-]*"
-_RA2 = re.compile(r'\\"(' + _NAME + r')\\"(\s*:\s*)\\"(?:(?!\\").)*\\"', re.I)
-_RA = re.compile(r'"(' + _NAME + r')"(\s*:\s*)"(?:[^"\\]|\\.)*"', re.I)
-_RB = re.compile(r'(?<![A-Za-z0-9_.\-"])(' + _NAME + r')(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|(?:(?:bearer|basic)\s+)?[^\s&,;"\']+)', re.I)
-_RC = re.compile(r'\b(bearer)\s+[A-Za-z0-9._~+/=\-]+', re.I)
-_RD = re.compile(r'([?&])([utsp])=([^&\s"\'\\#<>]+)')
-_RE = re.compile(r'(\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@"]+:[^/\s@"]+@')
+_F = re.A | re.I
+_RA2 = re.compile(r'\\"(' + _NAME + r')\\"(' + _WS + r'*:' + _WS + r'*)\\"(?:(?!\\")[^\r\n])*\\"', _F)
+_RA = re.compile(r'(["\'])(' + _NAME + r')\1(' + _WS + r'*:' + _WS + r'*)'
+                 r'(?:(")(?:[^"\\\r\n]|\\[^\r\n])*"|(\')(?:[^\'\\\r\n]|\\[^\r\n])*\')', _F)
+_RB = re.compile(r'(?<![A-Za-z0-9_.\-"])(' + _NAME + r')(' + _WS + r'*[:=]' + _WS + r'*)'
+                 r'(?:(")(?:[^"\\\r\n]|\\[^\r\n])*"|(\')(?:[^\'\\\r\n]|\\[^\r\n])*\''
+                 r'|(?:(?:bearer|basic)' + _WS + r'+)?[^ \t\r\n\f\v&,;"\']+)', _F)
+_RC = re.compile(r'(?<![A-Za-z0-9_])(bearer)' + _WS + r'+[A-Za-z0-9._~+/=\-]+', _F)
+_RD = re.compile(r'([?&])([utsp])=([^& \t\r\n\f\v"\'\\#<>]+)', re.A)
+_RE = re.compile(r'((?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9+.\-]*://)'
+                 r'(?:[^/ \t\r\n\f\v:@"]+:[^/ \t\r\n\f\v@"]+@'
+                 r'|(?!\[)[^/ \t\r\n\f\v:@"]+:(?!\d{1,5}[^A-Za-z0-9_])[^/@"\r\n]{1,64}?@)', re.A)
 
 
 def reference(s: str) -> str:
     s = _RA2.sub(lambda m: '\\"%s\\"%s\\"%s\\"' % (m.group(1), m.group(2), _M), s)
-    s = _RA.sub(lambda m: '"%s"%s"%s"' % (m.group(1), m.group(2), _M), s)
+
+    def a(m):
+        q, vq = m.group(1), m.group(4) or m.group(5)
+        return f"{q}{m.group(2)}{q}{m.group(3)}{vq}{_M}{vq}"
+    s = _RA.sub(a, s)
 
     def b(m):
-        quoted = m.group(0)[len(m.group(1)) + len(m.group(2)):].startswith('"')
-        return m.group(1) + m.group(2) + ('"%s"' % _M if quoted else _M)
+        vq = m.group(3) or m.group(4) or ""
+        return m.group(1) + m.group(2) + vq + _M + vq
     s = _RB.sub(b, s)
     s = _RC.sub(lambda m: m.group(1) + " " + _M, s)
     s = _RD.sub(lambda m: m.group(1) + m.group(2) + "=" + _M, s)
@@ -97,7 +110,8 @@ def reference(s: str) -> str:
 PIECES = ("token", "Token", "key", "apiKey", "password", "secret", "authorization", "bearer ",
           "Basic ", "=", ":", " : ", '"', '\\"', "\\", "&", "?", "u", "t", "s", "p", "x", "a",
           "9", "-", ".", "_", "+", "/", "//", "://", "@", " ", "  ", "\t", "'", ",", ";", "#",
-          "<", ">", "é", "日", "https", "nd.example", "u=", "&t=", "?s=", "{", "}", "[removed]")
+          "<", ">", "é", "日", "\xa0", "\x0b", "\x0c", "'", "''", "password='", "'key': '",
+          "{'token': \"", "ſ", "https", "bob:pa ss@", "1234 abc@", "[::1]:80 x@", "nd.example", "u=", "&t=", "?s=", "{", "}", "[removed]")
 
 
 def t_same_as_reference() -> list[str]:
@@ -127,7 +141,7 @@ def t_same_as_reference() -> list[str]:
                 break
     for c in VECTORS["cases"]:
         if reference(c["input"]) != c["output"]:
-            f.append(f"{c['name']}: the copied reference disagrees with the vectors (fix the copy)")
+            f.append(f"{c['name']}: the naive reference disagrees with the vectors")
     return f
 
 
@@ -143,6 +157,8 @@ SHAPES = {
     "escaped quote then key": None,
     "x:// then a": None,
     "mixed": None,
+    "unclosed single quote": None,
+    "unclosed single quote, no key": None,
 }
 TAIL = " ?u=bob&t=PLANTtail1&s=PLANTtail2 https://bob:PLANTtail3@nd.example/x"
 
@@ -155,6 +171,10 @@ def shape(name: str) -> str:
         return '"' + "key" * (MB // 3)
     if name == "escaped quote then key":
         return '\\"' + "key" * (MB // 3)
+    if name == "unclosed single quote":
+        return "password='" + "hunter two " * (MB // 11)
+    if name == "unclosed single quote, no key":
+        return "'key" + "a b " * (MB // 4)
     if name == "x:// then a":
         return "x://" + "a" * MB
     parts = [u * (MB // 10 // len(u)) for u in ("ab-", "a.", "a.b.c-", "key", "-key-")]
