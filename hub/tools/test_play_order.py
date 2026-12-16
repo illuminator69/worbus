@@ -50,6 +50,17 @@ def rows(prefix, n):
             for i in range(n)]
 
 
+def _ws_up(port: int) -> None:
+    """The socket port is up when a real websocket handshake completes. A bare TCP connect
+    made the hub log an EOFError handshake traceback per spawn (B-462, review 4). Raises
+    OSError until then."""
+    from websockets.sync.client import connect
+    try:
+        connect(f"ws://127.0.0.1:{port}", open_timeout=2, close_timeout=1).close()
+    except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as e:
+        raise OSError(str(e))
+
+
 def wait_hub_up(port: int, hport: int, proc, timeout: float = 20.0) -> None:
     """B-462: a hub subprocess is ready when its health port answers and its socket port
     accepts, not after a fixed sleep (importing it takes seconds on a loaded machine).
@@ -61,8 +72,8 @@ def wait_hub_up(port: int, hport: int, proc, timeout: float = 20.0) -> None:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{hport}/", timeout=1):
                 pass
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return
+            _ws_up(port)
+            return
         except OSError:
             if time.monotonic() > deadline:
                 raise RuntimeError(f"the hub's health port {hport} did not answer in {timeout} s")

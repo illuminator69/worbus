@@ -36,6 +36,8 @@ import json
 import os
 import subprocess
 import socket
+import websockets
+import websockets.exceptions
 import sys
 import tempfile
 import time
@@ -48,6 +50,17 @@ HUB_DIR = os.path.join(os.path.dirname(__file__), "..")
 
 def mix(client, mid):
     return next((m for m in client.mixes if m["id"] == mid), None)
+
+
+def _ws_up(port: int) -> None:
+    """The socket port is up when a real websocket handshake completes. A bare TCP connect
+    made the hub log an EOFError handshake traceback per spawn (B-462, review 4). Raises
+    OSError until then."""
+    from websockets.sync.client import connect
+    try:
+        connect(f"ws://127.0.0.1:{port}", open_timeout=2, close_timeout=1).close()
+    except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as e:
+        raise OSError(str(e))
 
 
 def spawn(port, state, timeout=20.0):
@@ -65,8 +78,8 @@ def spawn(port, state, timeout=20.0):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{hport}/", timeout=1):
                 pass
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return proc
+            _ws_up(port)
+            return proc
         except OSError:
             if time.monotonic() > deadline:
                 stop(proc)
