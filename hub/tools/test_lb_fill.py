@@ -156,6 +156,26 @@ async def run() -> list[str]:
     if got != [("filed_elsewhere", sentence, True), ("some_future_kind", "x", None)]:
         failures.append(f"fill_unknown_kind_passes: {got}")
 
+    # B-387 (contract C5): lb-bot sends a gap frame when a source search starts and when it
+    # ends; each reaches the clients with its own status and taskStatus. A gap frame whose
+    # status is "picking" counts as settled and flushes the attention caches (harmless, since
+    # those are re-read; pinned so it is known); it never flushes the album source list.
+    att = ("GET", "/lb/attention")
+    fake.frames.clear()
+    hub.LB._cache_put(key_for(att, "/api/attention"), 200, b"{}", "application/json")
+    hub.LB._cache_put(key_for(sources, "/api/album/sources?rgid=r"), 200, b"{}", "application/json")
+    await push({"kind": "gap", "key": "g7", "status": "picking", "taskStatus": "running"})
+    flushed = hub.LB._cache_get(key_for(att, "/api/attention")) is None
+    await push({"kind": "gap", "key": "g7", "status": "picking", "taskStatus": "running"})
+    await push({"kind": "gap", "key": "g7", "status": "picking", "taskStatus": "finished"})
+    got = [(f.get("kind"), f.get("status"), f.get("taskStatus")) for f in fake.frames]
+    if got != [("gap", "picking", "running")] * 2 + [("gap", "picking", "finished")]:
+        failures.append(f"gap_search_frames_pass: {got}")
+    if not flushed:
+        failures.append("gap_search_frames_pass: a settled gap frame left the attention cache (the pin is stale)")
+    if hub.LB._cache_get(key_for(sources, "/api/album/sources?rgid=r")) is None:
+        failures.append("gap_search_frames_pass: a gap frame flushed the album source list")
+
     status, _h, _b = await push({"kind": "library", "key": "x"})
     if status != 400:
         failures.append(f"unknown kind should be 400, got {status}")
@@ -191,7 +211,7 @@ def main() -> int:
         print(f"FAIL - {f}")
     if failures:
         return 1
-    print("PASS - lb fill: unknown failureKind passes/no library flush on progress/sources dropped on terminal/frame typed and bounded/bad pushes refused")
+    print("PASS - lb fill: unknown failureKind and gap search frames pass/no library flush on progress/sources dropped on terminal/frame typed and bounded/bad pushes refused")
     return 0
 
 

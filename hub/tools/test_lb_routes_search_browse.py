@@ -16,6 +16,9 @@ bearer that records every query string.
                                    not cached (the next call goes upstream again)
   test_partial_pictures_not_cached a `partial: true` answer: two identical calls make two
                                    upstream calls; a complete one makes one
+  test_deezer_editorial_and_chart_502_not_cached  (B-584) lb-bot's 502 on /lb/deezer/editorial
+                                   and /chart reaches the client; the next ask gets the
+                                   recovered 200; that 200 is then cached
   test_images_is_part_of_the_cache_key  similar with images=1 and without: two upstream calls
   test_pictures_spec               in process: 6 h TTL, slow timeout, cached, and
                                    not in LB_LIBRARY_ROUTES
@@ -48,6 +51,7 @@ class StubLbBot:
     def __init__(self) -> None:
         self.fail_pictures = False
         self.partial = False
+        self.deezer_fail: set[str] = set()      # paths answering 502 (B-584)
         self.seen: list[dict] = []
         self.lock = threading.Lock()
         stub = self
@@ -77,6 +81,11 @@ class StubLbBot:
                     self._send(200, {"ok": True, "epoch": "1-a", "headSeq": 3, "identity": 1})
                 elif path == "/api/artist/pictures" and stub.fail_pictures:
                     self._send(502, {"error": "deezer down", "retryable": True})
+                elif path in ("/api/deezer/chart", "/api/deezer/editorial"):
+                    if path in stub.deezer_fail:
+                        self._send(502, {"error": "Deezer unavailable: timed out", "retryable": True})
+                    else:
+                        self._send(200, {"albums": [{"title": "A"}]})
                 elif path == "/api/artist/pictures":
                     self._send(200, {"pictures": {}, "partial": stub.partial})
                 elif path in ("/api/artist/similar", "/api/artist/lookup"):
@@ -213,6 +222,35 @@ async def t_images_key(h, lb, bearer):
     return f
 
 
+async def t_deezer_502(h, lb, bearer):
+    """B-584, contract C5: a Deezer failure on /lb/deezer/editorial (and the chart) reaches
+    the client as lb-bot's 502, and the next ask goes upstream and gets the recovered 200."""
+    f = []
+    for route, up in (("/lb/deezer/editorial", "/api/deezer/editorial"),
+                      ("/lb/deezer/chart", "/api/deezer/chart")):
+        q = f"{route}?genre=502test{up[-3:]}&limit=5"
+        lb.deezer_fail.add(up)
+        try:
+            n = len(lb.calls(up))
+            for i in range(2):
+                st, p = await asyncio.to_thread(_get, h, q, bearer)
+                if st != 502 or "Deezer unavailable" not in str(p):
+                    f.append(f"{route} failing call {i + 1} answered {st} {p}")
+            got = len(lb.calls(up)[n:])
+            if got != 2:
+                f.append(f"{route}: two failing asks made {got} upstream call(s), not 2 (a 502 was cached)")
+        finally:
+            lb.deezer_fail.discard(up)
+        st, p = await asyncio.to_thread(_get, h, q, bearer)
+        if st != 200 or p.get("albums") != [{"title": "A"}]:
+            f.append(f"{route}: after the stand-in recovered the ask answered {st} {p}")
+        n2 = len(lb.calls(up))
+        await asyncio.to_thread(_get, h, q, bearer)
+        if len(lb.calls(up)) != n2:
+            f.append(f"{route}: the recovered 200 was not cached")
+    return f
+
+
 def t_spec() -> list[str]:
     os.environ.setdefault("HUB_TOKEN", "test-token")
     import hub  # noqa: PLC0415
@@ -245,7 +283,8 @@ async def main_async() -> list[str]:
                          ("test_pictures_routed_and_cached", t_pictures),
                          ("test_pictures_502_passes_through", t_502),
                          ("test_partial_pictures_not_cached", t_partial),
-                         ("test_images_is_part_of_the_cache_key", t_images_key)):
+                         ("test_images_is_part_of_the_cache_key", t_images_key),
+                         ("test_deezer_editorial_and_chart_502_not_cached", t_deezer_502)):
             try:
                 got = await fn(h, lb, bearer)
             except Exception:  # noqa: BLE001
@@ -271,7 +310,7 @@ def main() -> int:
         return 1
     print("PASS - lb routes search-browse: similar-and-lookup-forward-images/"
           "pictures-routed-names-intact-cached-6h/502-passes-and-is-not-cached/"
-          "partial-not-cached/images-in-cache-key/spec-not-in-library-routes")
+          "partial-not-cached/images-in-cache-key/deezer-502-not-cached/spec-not-in-library-routes")
     return 0
 
 

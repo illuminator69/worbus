@@ -1559,7 +1559,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/artist/similar` | same | `mbid`, `name`, `limit`, `images` | 60 s |
 | `GET /lb/artist/related` | same | `mbid`, `name`, `limit` | 60 s (cleared by `/lb/notify`) |
 | `GET /lb/deezer/chart` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
-| `GET /lb/deezer/editorial` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`) |
+| `GET /lb/deezer/editorial` | same | `limit`, `genre` | 6 h (cleared by `/lb/notify`); a Deezer failure with no list is lb-bot's **502** `{error: "Deezer unavailable: …"}`, as for the chart, and the hub stores only 200s, so a failure is never cached |
 | `GET /lb/deezer/genres` | same | — | 6 h (**not** cleared by `/lb/notify`) |
 | `POST /lb/resolve-link` | same | body `url` | — |
 | `GET /lb/wishlist` | same | — | **never, and never coalesced, for anyone** (every row carries the caller's own `mine`/`askedAt`; a non-admin's list holds their own asks) |
@@ -2133,7 +2133,10 @@ field, into a `library` broadcast (§5.4) to every connected device.
 **`/lb/fill`**: when a fill's ledger row moves — any state transition, and transfer
 progress throttled to ≥ 5 points or ≥ 10 s — lb-bot POSTs the `album/status` view
 (minus `files[]`) with `kind: "album"` and `key: <rgid>`, or a gap summary with
-`kind: "gap"` and `key: <group_id>`, or `{kind: "wishlist", key: <rgid>, state:
+`kind: "gap"` and `key: <group_id>` (also sent when a gap's source search **starts**
+and when it **ends**, finished, failed or cancelled, the closing one carrying the final
+`taskStatus`; a gap frame with `status: "picking"` counts as settled and flushes the
+hub's attention caches, which is harmless), or `{kind: "wishlist", key: <rgid>, state:
 "landed"}` when a wishlist row's record arrives. The hub rebuilds it, typed and
 bounded (strings ≤ 200, `ndAlbumIds` ≤ 16, unknown keys dropped, unknown kinds
 `400`), into a **`fill` broadcast** — its own frame, deliberately: a `library`
