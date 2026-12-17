@@ -1985,9 +1985,14 @@ LB_ROUTES: dict[tuple[str, str], dict] = {
         # source — a JSON boolean the body filter passes through untouched. Without
         # it here the hub drops the key silently and lb-bot downloads the album's
         # tracks only; the client learns that from the `allFiles` echo in the answer.
+        # `overruleNames` ("Download it anyway", PROTOCOL §15.5): the person's word
+        # that a folder whose files are named as other versions is wanted anyway.
+        # Passed as sent (lb-bot takes JSON `true` only); unlisted, the hub would
+        # drop it and the answer's echo would be absent, which the apps read as
+        # "this server did not take the request".
         "body": ("rgid", "release_mbid", "artist", "title", "total_tracks",
                  "sourceUsername", "sourceFolder", "quality", "excludeUsers",
-                 "allowMp3", "allFiles"),
+                 "allowMp3", "allFiles", "overruleNames"),
         "cache": False,
         "timeout": PROXY_SLOW_TIMEOUT,
     },
@@ -6760,7 +6765,12 @@ _LB_FILL_INT = ("done", "failed", "total", "percent", "bytesDone", "bytesTotal",
                 "speedBps", "activeFiles", "attempts", "leftOut")
 _LB_FILL_FLOAT = ("updatedAt", "serverTime", "retryAt")
 _LB_FILL_BOOL = ("retryable", "mp3WouldHelp", "allowMp3", "cancellable", "verifyGaveUp",
-                  "allFiles")
+                  "allFiles", "forceable", "overruleNames")
+# Strings copied whenever the push has the key, the empty string included (the
+# loop over `_LB_FILL_STR` drops an empty value). An app keeps a field's last
+# said value while a frame leaves it out, so a `refusal` that has ended must be
+# sayable as "": dropped, the app would keep showing the old refusal's headline.
+_LB_FILL_STR_KEEP_EMPTY = ("refusal",)
 # A fill that ended makes the ranked source list it was picked from stale: a
 # "try another source" re-read within the 60 s TTL got the same list back,
 # with the peer that had just failed still at the top.
@@ -6871,6 +6881,10 @@ def _lb_fill_frame(payload: dict) -> Optional[dict]:
     for key in _LB_FILL_STR:
         value = _as_str(payload.get(key), _LB_NOTIFY_STR_MAX)
         if value:
+            frame[key] = value
+    for key in _LB_FILL_STR_KEEP_EMPTY:
+        value = _as_str(payload.get(key), _LB_NOTIFY_STR_MAX)
+        if value is not None:
             frame[key] = value
     for key in _LB_FILL_INT:
         value = payload.get(key)

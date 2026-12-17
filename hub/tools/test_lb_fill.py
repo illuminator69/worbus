@@ -48,12 +48,14 @@ class Protocol:
 class FakeHub:
     def __init__(self) -> None:
         self.frames: list[dict] = []
+        self.everyone: list[dict] = []
 
+    # A frame sent to every socket is kept apart, so the test can say none was
+    # (the per-user routing itself is test_space_frames.py's).
     async def _broadcast(self, obj: dict) -> None:
-        self.frames.append(obj)
+        self.everyone.append(obj)
 
-    # Worbus P2 (H3): the fill relay sends to admins only; this fake records it
-    # the same way, so every frame assertion below is unchanged.
+    # Worbus P2 (H3): the fill relay sends to admins only.
     async def _broadcast_admins(self, obj: dict) -> None:
         self.frames.append(obj)
 
@@ -137,6 +139,36 @@ async def run() -> list[str]:
                 failures.append(f"push {extra}: frame[{k!r}] = {got.get(k)!r}, want {want[k]!r}")
             if k not in want and k in got:
                 failures.append(f"push {extra}: frame carries {k!r}={got[k]!r}, want it absent")
+
+    # Download anyway (contract C-9): `forceable` and `overruleNames` are booleans that
+    # arrive as said, false included; `refusal` is a string copied whenever the push has
+    # the key, the empty string included (an app keeps the last said value when a field
+    # is absent, so "" must be sayable). A push with none of the three adds none.
+    new_keys = ("refusal", "forceable", "overruleNames")
+    for extra, want in (
+            ({}, {}),
+            ({"refusal": "other_versions", "forceable": True, "overruleNames": False},
+             {"refusal": "other_versions", "forceable": True, "overruleNames": False}),
+            ({"refusal": "", "forceable": False, "overruleNames": True},
+             {"refusal": "", "forceable": False, "overruleNames": True}),
+            ({"refusal": 7}, {}), ({"refusal": None}, {}),
+            ({"refusal": "x" * 500}, {"refusal": "x" * hub._LB_NOTIFY_STR_MAX})):
+        fake.frames.clear()
+        await push({"kind": "album", "key": "rg-1", "state": "failed", **extra})
+        got = fake.frames[0] if fake.frames else {}
+        for k in new_keys:
+            if k in want and got.get(k) != want[k]:
+                failures.append(f"push {extra!r:.80}: frame[{k!r}] = {got.get(k)!r:.80}, want {want[k]!r:.80}")
+            if k not in want and k in got:
+                failures.append(f"push {extra!r:.80}: frame carries {k!r}={got[k]!r:.80}, want it absent")
+    # The rule for "" is `refusal`'s own: the other strings still drop an empty value.
+    fake.frames.clear()
+    await push({"kind": "album", "key": "rg-1", "state": "failed", "reason": "", "failureKind": ""})
+    if fake.frames and ("reason" in fake.frames[0] or "failureKind" in fake.frames[0]):
+        failures.append(f"an empty reason/failureKind is now relayed: {fake.frames[0]}")
+    # Fills name peers: every fill frame went to admin sockets, none to everyone.
+    if fake.everyone:
+        failures.append(f"a fill frame went to every socket, not admins only: {fake.everyone}")
 
     # gap and wishlist kinds pass; anything else is refused
     fake.frames.clear()

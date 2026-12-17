@@ -283,6 +283,35 @@ def main() -> int:
                 failures.append(f"album/download: existing keys changed: {sent[0][2]}")
         if json.loads(out) != echo:
             failures.append(f"album/download: the allFiles echo was altered: {out!r}")
+        # --- Download anyway (contract C-1 / C-9): `overruleNames` reaches lb-bot
+        # untouched in both request shapes (lb-bot's `is True` decides, so a string
+        # or a 1 is passed as sent); an unlisted neighbour is still dropped; the
+        # echo comes back unaltered, a false one included.
+        for body, echo in (
+                ({"rgid": "g", "release_mbid": "r", "sourceUsername": "peer",
+                  "sourceFolder": "f", "overruleNames": True, "overruleFolder": "x"},
+                 {"ok": True, "existing": False, "overruleNames": True, "allFiles": True}),
+                ({"rgid": "g", "release_mbid": "r", "overruleNames": True, "forceFolder": "x"},
+                 {"ok": True, "existing": True, "overruleNames": False}),
+                ({"rgid": "g", "release_mbid": "r", "overruleNames": "yes"},
+                 {"ok": False, "code": "force_stale"}),
+                ({"rgid": "g", "release_mbid": "r", "overruleNames": 1}, {"ok": True})):
+            HITS.clear()
+            NEXT_POST[0] = (200, echo)
+            status, _h, out = post("/lb/album/download", body)
+            sent = [h for h in HITS if h[0] == "POST"]
+            if status != 200 or len(sent) != 1:
+                failures.append(f"overruleNames {body}: status {status}, hits {HITS}")
+                continue
+            got = sent[0][2]
+            if "overruleNames" not in got or got["overruleNames"] != body["overruleNames"] \
+                    or type(got["overruleNames"]) is not type(body["overruleNames"]):
+                failures.append(f"overruleNames did not reach lb-bot as sent: {body} -> {got}")
+            for k in ("overruleFolder", "forceFolder"):
+                if k in got:
+                    failures.append(f"album/download: an unlisted neighbour {k!r} was forwarded")
+            if json.loads(out) != echo:
+                failures.append(f"album/download: the overruleNames echo was altered: {out!r}")
         spec = hub.LB_ROUTES[("POST", "/lb/album/download")]
         if spec.get("timeout") != hub.PROXY_SLOW_TIMEOUT or spec.get("cache"):
             failures.append("album/download: timeout or cache changed")

@@ -1575,7 +1575,7 @@ validate it again (http(s) only) and hide the link when it is empty. Added
 | `GET /lb/meta/artist` | `GET /api/meta/artist` | `mbid`, `name`, `refresh` | 6 h |
 | `GET /lb/meta/album` | `GET /api/meta/album` | `rgid`, `release_mbid`, `refresh` | 6 h (carries `findIt`, §15.7) |
 | `GET /lb/album/sources` | same | `rgid`, `release_mbid`, `artist`, `album`, `total` | 60 s |
-| `POST /lb/album/download` | same | `rgid`, `release_mbid`, `artist`, `title`, `total_tracks`, `sourceUsername`, `sourceFolder`, `quality`, `excludeUsers`, `allowMp3`, `allFiles` (boolean, §15.5) | — (45 s timeout) |
+| `POST /lb/album/download` | same | `rgid`, `release_mbid`, `artist`, `title`, `total_tracks`, `sourceUsername`, `sourceFolder`, `quality`, `excludeUsers`, `allowMp3`, `allFiles` (boolean, §15.5), `overruleNames` (§15.5) | — (45 s timeout) |
 | `GET /lb/album/status` | same | `release_mbid`, `rgid` | **never** (fast pool) |
 | `GET /lb/fills` | `GET /api/fills` | `release_mbids`, `group_ids` (comma-separated, ≤ 32 each) | **never** (fast pool) |
 | `POST /lb/album/cancel` | `POST /api/album/cancel` | `release_mbid` | — (fast pool) |
@@ -2150,7 +2150,7 @@ just failed. Nothing is replayed on `welcome`: the push accelerates the poll
 (§15, `/lb/fills`) and never replaces it. Both clients hand a `fill` frame and a
 poll answer to the **same** apply function, so push cannot disagree with poll.
 `/lb/notify` also drops the hub's cached `GET /lb/overrides` since 2026-10-12 (§15.5). The frame's typed
-fields include the per-fill `leftOut` and `allFiles` (§15.5).
+fields include the per-fill `leftOut` and `allFiles`, and `refusal`, `forceable` and `overruleNames` (§15.5).
 
 - Configured **on lb-bot**: `LB_BOT_HUB_URL` + `LB_BOT_HUB_TOKEN` (the same
   `HUB_TOKEN`). **Required since Worbus P1** (lb-bot names them at start-up when
@@ -2250,6 +2250,7 @@ ledger outcomes are `running`, `done`, `failed`, `needsPick`, `cancelled`,
 | done (`verified`) | In your library | — | — | Open album · Dismiss |
 | done (`placed` + `verifyGaveUp`) | Added — Navidrome hasn't indexed it yet | — | — | Open album · Dismiss |
 | failed · `needs_match` | Downloaded, but needs sorting out in lb-bot | `reason` | — | Dismiss |
+| failed · `refusal` is `other_versions` | This source's files are named as other versions | `reason` verbatim · "Tried {n} times" when n > 1 | — | Download it anyway… (only with `forceable`) · per the rules below, never Add to wishlist · Dismiss |
 | failed, by `failureKind` | `no_source` → Nobody is sharing this one · `format_rejected` → No copy in an allowed format · `transfer_failed` → The download itself failed · `placement_failed` → Downloaded, but couldn't be filed into the library · `filed_elsewhere` → Filed as a different album (the downloaded folder was filed into the library as another album; the request is still open; `reason` is the detail line) · `mb_unavailable` → Downloaded — MusicBrainz wouldn't answer, so it couldn't be tagged · else → Couldn't get this one | `reason` verbatim · "Tried {n} times" when n > 1 · "Retrying automatically in {N}s" while `retryAt` is ahead · one explanatory line (below) | — | per the rules below · Dismiss |
 | cancelled | Cancelled | — | — | Open album · Dismiss |
 | gaveUp | Stopped tracking this one | the reason ("lb-bot no longer knows this download" / "No progress for 20 minutes") | — | Open album · Dismiss |
@@ -2265,8 +2266,12 @@ Button rules, identical in both:
 - **Allow MP3 and retry** iff outcome is `failed` and `mp3WouldHelp` — through the
   review group when the row has one, else through `allowMp3` on the download. The
   retry runs only if the opt-in took.
-- **Add to wishlist** iff outcome is `failed`, `failureKind` is `no_source` and the row
-  has an `rgid`; on success the row is dismissed — the wishlist is where it lives now.
+- **Add to wishlist** iff outcome is `failed`, `failureKind` is `no_source`, `refusal` is
+  not `other_versions` and the row has an `rgid`; on success the row is dismissed — the
+  wishlist is where it lives now.
+- **Download it anyway…** iff outcome is `failed`, `refusal` is `other_versions` and
+  `forceable` is true (§15.5). It opens the one confirmation, then sends
+  `POST /lb/album/download` with `overruleNames: true` and no source fields.
 - **Open album** → the external album page, where "Download" lives; a cancel is
   started again from there, never with a Retry on the row.
 - **Dismiss** iff settled.
@@ -2274,7 +2279,10 @@ Button rules, identical in both:
 Explanatory lines: "Asking again would hit the same problem — this one needs fixing
 in lb-bot." when nothing above is offered; "Nobody had it this time. The swarm
 changes — add it to the wishlist and lb-bot will keep looking every few hours."
-above a wishlist button. Three ledger rules go with the table: a **failed poll is
+above a wishlist button, so never on a `refusal: "other_versions"` row. That row's
+headline is checked before `failureKind`'s (its `failureKind` stays `no_source`), and
+is the same wherever a client draws the fill, a row only lb-bot knows from
+`/lb/activity` included. Three ledger rules go with the table: a **failed poll is
 not an answer** (the row keeps its state and gains the "can't reach" line;
 `unknown` is never inferred from an error), `unknown` from lb-bot is **bounded
 patience on the clock** (a 30 s grace after the tap, then two minutes continuous
@@ -2656,7 +2664,7 @@ that read and stores the fresh answer under the ordinary key. lb-bot answers 502
 stored entry when a source did not answer; `found: false` is stored and answered only when the sources
 answered and had nothing.
 
-### 15.5 Album release override, cover, artist name merge, and "download all files"
+### 15.5 Album release override, cover, artist name merge, "download all files" and "download it anyway"
 
 Added 2026-10-12; route rows are in the §15 table. The wire is **additive**:
 an older lb-bot answers the new GETs `404` with no `code` and the new POSTs `405`, and a client treats that as
@@ -2860,6 +2868,66 @@ release's tracks when the folder has them all**, and reports when a source has m
   all M files" (`M = fileCount`) that sends the same request plus `allFiles: true`. Where a client already shows
   a status line for a running or finished album download, `leftOut > 0` adds "N other files in the folder were
   left out".
+
+#### "Download it anyway"
+
+Added 2026-12-17. A whole-album download passes over a folder whose audio files are **all named as other versions
+of the release's tracks** (live takes, demos and the like): the fill fails `no_source` and its row says why in
+`refusal: "other_versions"`. "Download it anyway" is an admin's explicit word that such a folder is wanted all the
+same. It is never inferred, and never set by the wishlist, the automatic retry, a source switch or failover, a
+plain Retry or Pin.
+
+- **`POST /lb/album/download`** body gains **`overruleNames`**: JSON `true` and nothing else (any other value is
+  not the request; the hub passes the key as sent and lb-bot decides). It comes in exactly two shapes:
+  - *the picker's row*: with `sourceUsername` **and** `sourceFolder`. `sourceUsername` without `sourceFolder` is a
+    400 `{"error": "overruleNames needs the picked folder (sourceUsername and sourceFolder)"}`. A folder is never
+    forced by a peer's name alone.
+  - *the failure card*: with **neither**. lb-bot takes the peer and the folder from that release's ledger row, read
+    before the new fill clears it, and only when the row is `forceable`. Otherwise 409 `{"ok": false, "code":
+    "force_stale", "error": "That source is no longer on record. Search again and pick it."}` and nothing starts.
+- **What it changes.** For the picked folder only: it is asked for every audio file (as `allFiles` asks, so the row
+  reads `allFiles: true`, `leftOut: 0`), and its files are filed even where their names say another version. Each
+  such file is filed in the album under **its own title** (its own title tag, else the title its name gives), with
+  the album's release ids, disc and track number; it gets the track's recording id only when its own id tag or its
+  fingerprint confirms it. So a forced album of live takes is in the library holding them under their own titles,
+  and the album's own tracks still count as missing. Fewer than half of the album paired files nothing, as without
+  it. A folder the fill moves on to (another of the walk's folders, a switch, a failover) is asked as usual.
+- **The answer echoes `overruleNames`** (boolean) on every 200 of this route: for a new fill what was asked; for
+  `existing: true` what **that** fill was started with. `allFiles` keeps its own echo. A client reads it so:
+  `existing: true` with the echo false → "This album is already downloading. That download was not changed.";
+  the echo **absent** (an older server, or a hub that dropped the key) → "This server did not take the request to
+  download it anyway." and it claims nothing about how the files are filed; 409 `force_stale` → lb-bot's `error`.
+- **The fill view** (`GET /lb/album/status`, each album in `GET /lb/fills`, and the pushed `fill` frame) gains
+  `refusal` (string: `"other_versions"` when the picked folder was passed over for its names, `""` otherwise; every
+  caller), `forceable` (boolean: lb-bot still holds that folder, so the request with no source can take it; **admins
+  only**, removed from a non-admin's answer, and the frame goes to admins only) and `overruleNames` (boolean: the
+  fill's current source was taken at the person's word; false after a switch, like `allFiles`). Old ledger rows read
+  `""` / `false`. `GET /lb/activity`'s request rows gain `refusal` (and no `forceable`: those rows carry no buttons).
+- **The pushed frame.** `forceable` and `overruleNames` are in the frame's boolean fields. `refusal` is a string
+  with a rule of its own: it is copied **whenever the push has the key, the empty string included** (the other
+  strings drop an empty value), cut at 200 characters, and dropped when it is not a string. A client keeps a
+  field's last said value while a frame leaves it out, so a refusal that has ended has to be sayable as `""`.
+  An lb-bot that sends none of the three adds none.
+- **What a client keeps.** A field **absent** from a frame keeps the last said value; a value present (`false`
+  and `""` included) replaces it; a poll's value is the truth. The kept values are reset where `leftOut`'s are: a
+  new fill of the release, another source.
+- **`GET /lb/album/sources`** rows gain **`otherVersions`** (boolean, on every row). A row whose title count is
+  full and whose audio files are all named as other versions has `otherVersions: true`, the label **"files named
+  as other versions of the album's tracks"** appended to its risk `flags` (a list of strings), `coverageFull:
+  false`, and is never `recommended`. The rows come in this order, and `rank` and `recommended` are computed on
+  it, so the first clean row is rank 1: rows asked and clean (in the usual order), then rows lb-bot ran out of
+  time to ask (a 1.5 s budget per request; these also read `coverageFull: false` and are never `recommended`),
+  then flagged rows. A client knows a flagged row by `otherVersions === true`, never by matching the label, and a
+  one-tap download never takes a flagged or not-asked first row.
+- **The folder never leaves lb-bot.** The folder a failed row keeps for the request with no source
+  (`forceFolder` inside lb-bot) is on no route, frame, task row, history record or log line.
+- **What both clients do.** A flagged picker row shows lb-bot's label as sent, and its action, in place of the
+  ordinary download, is **"Download it anyway…"** (the request with `sourceUsername` and `sourceFolder`). The
+  failure card is the §15.2 row. Both open **one** confirmation: title **"Download it anyway?"**, body **"These
+  files' names say they are other versions of the album's tracks. They will be filed in this album under their
+  own titles, and the album's own tracks will still count as missing."**, buttons **"Download anyway"** /
+  **"Cancel"**. A row whose fill has `overruleNames` true says, where it says what was asked: **"Filed under
+  their own titles."** None of these sentences names lb-bot or Worbus.
 
 #### What both clients do (there is no shared build; this is the contract)
 
