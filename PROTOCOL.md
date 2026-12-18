@@ -2872,8 +2872,9 @@ release's tracks when the folder has them all**, and reports when a source has m
 #### "Download it anyway"
 
 Added 2026-12-17. A whole-album download passes over a folder whose audio files are **all named as other versions
-of the release's tracks** (live takes, demos and the like): the fill fails `no_source` and its row says why in
-`refusal: "other_versions"`. "Download it anyway" is an admin's explicit word that such a folder is wanted all the
+of the release's tracks** (live takes, demos and the like). When that folder is the one a person **picked**, the
+fill fails `no_source` and its row says why in `refusal: "other_versions"`; an automatic fill that passes over
+every folder fails `no_source` with `refusal: ""`. "Download it anyway" is an admin's explicit word that such a folder is wanted all the
 same. It is never inferred, and never set by the wishlist, the automatic retry, a source switch or failover, a
 plain Retry or Pin.
 
@@ -2887,11 +2888,19 @@ plain Retry or Pin.
     "force_stale", "error": "That source is no longer on record. Search again and pick it."}` and nothing starts.
 - **What it changes.** For the picked folder only: it is asked for every audio file (as `allFiles` asks, so the row
   reads `allFiles: true`, `leftOut: 0`), and its files are filed even where their names say another version. Each
-  such file is filed in the album under **its own title** (its own title tag, else the title its name gives), with
-  the album's release ids, disc and track number; it gets the track's recording id only when its own id tag or its
-  fingerprint confirms it. So a forced album of live takes is in the library holding them under their own titles,
-  and the album's own tracks still count as missing. Fewer than half of the album paired files nothing, as without
-  it. A folder the fill moves on to (another of the walk's folders, a switch, a failover) is asked as usual.
+  such file is filed in the album as `<number> - <title>` under **its own title**: its own title tag when that tag
+  itself names another version of the track, or when the file's name does not; otherwise the title its file name
+  gives (the reading that begins with the track's title and names another version: "Deep Diving (Live)" from
+  `After - Deep Diving (Live).flac`; else the name's most literal reading); the track's own title only when the
+  name gives no title text. It is never filed under the track's bare title while its name names another version.
+  It carries the album's release ids, disc and track number, and the track's recording id only when its own id tag
+  or its fingerprint confirms it. A file of the folder that pairs without the override is filed as any file is.
+  So a forced album of live takes is in the library holding them under their own titles, and the album's own
+  tracks may still count as missing (takes as long as the tracks can be counted as the tracks by the next scan).
+  While its files keep their own recordings, a later request for the same album is not refused 409 `owned` on
+  those files' say-so and the album's wishlist row stays; when every such file carries its track's own recording,
+  the album is held and the row is removed, as for any fill. Fewer than half of the album paired files nothing,
+  as without it. A folder the fill moves on to (another of the walk's folders, a switch, a failover) is asked as usual.
 - **The answer echoes `overruleNames`** (boolean) on every 200 of this route: for a new fill what was asked; for
   `existing: true` what **that** fill was started with. `allFiles` keeps its own echo. A client reads it so:
   `existing: true` with the echo false → "This album is already downloading. That download was not changed.";
@@ -2925,9 +2934,10 @@ plain Retry or Pin.
   ordinary download, is **"Download it anyway…"** (the request with `sourceUsername` and `sourceFolder`). The
   failure card is the §15.2 row. Both open **one** confirmation: title **"Download it anyway?"**, body **"These
   files' names say they are other versions of the album's tracks. They will be filed in this album under their
-  own titles, and the album's own tracks will still count as missing."**, buttons **"Download anyway"** /
+  own titles, and the album's own tracks may still count as missing."**, buttons **"Download anyway"** /
   **"Cancel"**. A row whose fill has `overruleNames` true says, where it says what was asked: **"Filed under
-  their own titles."** None of these sentences names lb-bot or Worbus.
+  their own titles."**, only while the files are being fetched or once they are filed, never on a failed row
+  (`overruleNames` stays true on a failed row's wire). None of these sentences names lb-bot or Worbus.
 
 #### What both clients do (there is no shared build; this is the contract)
 

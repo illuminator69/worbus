@@ -161,6 +161,19 @@ async def run() -> list[str]:
                 failures.append(f"push {extra!r:.80}: frame[{k!r}] = {got.get(k)!r:.80}, want {want[k]!r:.80}")
             if k not in want and k in got:
                 failures.append(f"push {extra!r:.80}: frame carries {k!r}={got[k]!r:.80}, want it absent")
+    # The folder lb-bot keeps for the request with no source, and the peer that was
+    # clicked, never ride the frame (contract C-5: `forceFolder` leaves lb-bot on no
+    # route or frame; `pickedSource` is the status routes' alone).
+    fake.frames.clear()
+    await push({"kind": "album", "key": "rg-1", "state": "failed", "refusal": "other_versions",
+                "forceable": True, "forceFolder": "@@peer\\Music\\Planted Folder",
+                "pickedSource": "planted-peer"})
+    got = fake.frames[0] if fake.frames else {}
+    for k in ("forceFolder", "pickedSource"):
+        if k in got:
+            failures.append(f"the frame relays {k!r}: {got[k]!r:.60}")
+    if "Planted Folder" in repr(got) or "planted-peer" in repr(got):
+        failures.append("the frame carries the kept folder or the picked peer under another key")
     # The rule for "" is `refusal`'s own: the other strings still drop an empty value.
     fake.frames.clear()
     await push({"kind": "album", "key": "rg-1", "state": "failed", "reason": "", "failureKind": ""})
