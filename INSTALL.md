@@ -91,7 +91,10 @@ Each person in the household signs in with their own Navidrome account and gets 
 
 Add music you already have: upload albums or a .zip on lb-bot's page (Library › Add music), or
 mount a folder at `/import` and copy albums into it; lb-bot files what it recognises and lists
-the rest under To fix.
+the rest under To fix. It files FLAC, Opus and MP3 only.
+
+**Once an album is filed, its originals are removed from the import folder.** Put copies there,
+not your only collection. Mount it read-only (`:/import:ro`) to keep the originals.
 
 ## 5. Away from home
 
