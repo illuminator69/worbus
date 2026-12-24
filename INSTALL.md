@@ -89,6 +89,10 @@ for desktop, for example `0.7.0 (abc1234)`.
 
 Each person in the household signs in with their own Navidrome account and gets their own queues and devices.
 
+Add music you already have: upload albums or a .zip on lb-bot's page (Library › Add music), or
+mount a folder at `/import` and copy albums into it; lb-bot files what it recognises and lists
+the rest under To fix.
+
 ## 5. Away from home
 
 At home the apps use the server's home address. To use them from outside, put the server's port 4790 behind
