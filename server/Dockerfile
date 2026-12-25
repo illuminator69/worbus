@@ -4,14 +4,14 @@
 #
 # Build from the umbrella's ROOT, so hub/ and server/ are both in the context:
 #   docker build -f server/Dockerfile \
-#     --build-arg WORBUS_VERSION=0.9.0 --build-arg WORBUS_COMMIT=$(git rev-parse --short HEAD) .
+#     --build-arg WORBUS_VERSION=0.10.0 --build-arg WORBUS_COMMIT=$(git rev-parse --short HEAD) .
 # BuildKit reads server/Dockerfile.dockerignore beside this file (an allowlist: the
 # hub's tests, preview/ and the docs never enter the image).
 #
 # LBBOT_IMAGE is the lb-bot release this server release holds, by digest, set per
 # release (close-out replaces the placeholder below with the pushed digest). A local
 # build of both halves passes its own: --build-arg LBBOT_IMAGE=lb-bot:local.
-ARG LBBOT_IMAGE=ghcr.io/illuminator69/lb-bot@sha256:3077e794da17d8fb1fd9d0d8391fb06a8ca99f3b3cd38e11dae5b4243de35bfb
+ARG LBBOT_IMAGE=ghcr.io/illuminator69/lb-bot@sha256:2b6b914ff266e967b6cfe9dca74c6cfec0de3b053bae112b3866d9a1de6f6958
 FROM ${LBBOT_IMAGE}
 
 # lb-bot's image keeps its app in /app (listenbrainz_bot.py, web/dist, fpcalc from
