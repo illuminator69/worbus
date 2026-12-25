@@ -69,10 +69,12 @@ network.
 - **Worbus for Android:** the APK is on [worbus-android's Releases](https://github.com/illuminator69/worbus-android/releases).
   If the original Navic (from Obtainium, F-Droid or its own releases) is installed, you can leave it: Worbus
   has its own app ID and installs beside it. Later Worbus builds install over this one.
-  To be told about updates, add `https://github.com/illuminator69/worbus-android` to Obtainium with the APK
-  filter `Worbus-v.*\.apk`.
+  From 0.10.0 the app tells you when a new version is out. If you prefer Obtainium, give it
+  `https://github.com/illuminator69/worbus-android` with the APK filter `Worbus-v.*\.apk`.
 - **Worbus for desktop:** on [worbus-desktop's Releases](https://github.com/illuminator69/worbus-desktop/releases):
-  Linux (AppImage, deb, tar.xz), Windows (a portable zip) and macOS (dmg). The builds are not signed:
+  Linux (AppImage, deb, tar.xz), Windows (an installer or a portable zip, x64 and ARM64) and macOS (dmg).
+  From 0.10.0 the app tells you when a new version is out; a copy from the installer or the AppImage can update
+  itself, the others open the release page. The builds are not signed:
   - **Windows** shows "Windows protected your PC" (SmartScreen) on the first start: **More info**, then
     **Run anyway**.
   - **macOS** says the app cannot be checked: right-click it, **Open**, then **Open** again.

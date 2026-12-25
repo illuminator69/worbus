@@ -37,7 +37,7 @@ The server has no files to download: it is the image, which `compose.yaml` in th
   on [worbus-android's release](https://github.com/illuminator69/worbus-android/releases/tag/v{{version}}).
 - SHA-256 of the APK: `{{android_sha256}}`
 - Worbus {{version}} updates {{previous}} in place: install it over the one you have.
-- To be told about updates, add `https://github.com/illuminator69/worbus-android` to Obtainium with the APK filter
+- The app tells you when a new version is out. For Obtainium, use `https://github.com/illuminator69/worbus-android` with the APK filter
   `Worbus-v.*\.apk`.
 
 **Check who signed it.** Every Worbus for Android release is signed with the same key. Its certificate's SHA-256
@@ -60,7 +60,7 @@ The `certificate SHA-256 digest` it prints must be the fingerprint above. If it 
 {{desktop_new}}
 
 - Download: the files are on [worbus-desktop's release](https://github.com/illuminator69/worbus-desktop/releases/tag/v{{version}}):
-  Linux (AppImage, deb, tar.xz), Windows (a portable zip) and macOS (dmg).
+  Linux (AppImage, deb, tar.xz), Windows (an installer or a portable zip, x64 and ARM64) and macOS (dmg).
 - **macOS is built, not tested:** there is no Mac to run it on here. It should work; tell us in an issue if it does
   not.
 - The builds are not signed; INSTALL.md says what Windows and macOS show on the first start.
