@@ -89,6 +89,13 @@ for desktop, for example `0.7.0 (abc1234)`.
 
 Each person in the household signs in with their own Navidrome account and gets their own queues and devices.
 
+Add music you already have: upload albums or a .zip on lb-bot's page (Library › Add music), or
+mount a folder at `/import` and copy albums into it; lb-bot files what it recognises and lists
+the rest under To fix. It files FLAC, Opus and MP3 only.
+
+**Once an album is filed, its originals are removed from the import folder.** Put copies there,
+not your only collection. Mount it read-only (`:/import:ro`) to keep the originals.
+
 ## 5. Away from home
 
 At home the apps use the server's home address. To use them from outside, put the server's port 4790 behind

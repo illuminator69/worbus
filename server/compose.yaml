@@ -27,6 +27,10 @@ services:
       # Your music folder, the one Navidrome reads. Writable: lb-bot fixes covers and
       # places albums in it.
       - /path/to/your/music:/music
+      # Adding music (optional): albums copied into this folder are filed into the library,
+      # and then removed from it. Use a folder of copies, not your collection; add :ro to
+      # keep the originals.
+      # - /path/to/your/import-folder:/import
       # Downloading (optional): the folder slskd saves into, with SLSKD_URL and
       # SLSKD_API_KEY set in .env.
       # - /path/to/slskd/downloads:/downloads
