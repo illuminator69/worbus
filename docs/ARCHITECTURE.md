@@ -204,8 +204,7 @@ in Feishin (routed through the Electron main process to avoid CORS); native Ktor
 - `GET /api/sonic_fingerprint/generate?n=` and `POST /api/alchemy` → kept for older clients; the
   station engine (`PROTOCOL.md` §18) now calls `similar_tracks`, `alchemy`, `similar_artists`,
   `sonic_fingerprint` and `external/get_score` itself, from inside the hub.
-- `POST /api/clap/search` → text→mood search. (`chatPlaylist` intentionally **not** used — no LLM on
-  the server.)
+- `POST /api/clap/search` → text→mood search. (`chatPlaylist` is **not** used by Worbus.)
 
 All AudioMuse calls are **fail-soft**: a cold index, missing plugin or unreachable hub greys the
 feature out and falls back to Tier 1, never errors.

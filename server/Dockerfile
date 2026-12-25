@@ -40,6 +40,7 @@ ENV WORBUS_VERSION=${WORBUS_VERSION} \
     PYTHONUNBUFFERED=1
 LABEL org.opencontainers.image.title="Worbus Server" \
       org.opencontainers.image.source="https://github.com/illuminator69/worbus" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
       org.opencontainers.image.version="${WORBUS_VERSION}" \
       org.opencontainers.image.revision="${WORBUS_COMMIT}"
 

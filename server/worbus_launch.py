@@ -88,6 +88,16 @@ def _set(env: dict, name: str) -> bool:
     return bool(_value(env, name))
 
 
+def _flag(env: dict, name: str) -> bool:
+    """A switch is on only when it says `true` (any case; an env file's quotes around
+    it are taken off). `1`, `yes` and an empty value are off: a switch that lifts a
+    refusal must be meant."""
+    v = str(env.get(name) or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v.lower() == "true"
+
+
 def _service_secret(env: dict, root: Path) -> str:
     """HUB_TOKEN when set, else LB_BOT_HUB_TOKEN when set, else the side file,
     minted (32 random bytes as 64 hex, mode 0600) when absent. Both set apart is a
@@ -398,17 +408,82 @@ _OPEN_Q = re.compile(
     r"(?:'(?:[^'\\\r\n]|\\[^\r\n])*\\?\Z|\"(?:[^\"\\\r\n]|\\[^\r\n])*\\?\Z)", re.A | re.I)
 
 
+def _open_quotes(text: str, end: int) -> list[int]:
+    """For every k up to `end`, where the quoted string still open at `text[:k]` began, or
+    -1. Three kinds: a double-quoted string (a backslash escapes inside it), a
+    single-quoted one (a `'` opens only after something that is not a letter or digit, so
+    an apostrophe in a word does not), and JSON carried as text, where every quote is
+    written `\\"`. One pass for all of them: `_trim_cut` asks again after each cut."""
+    opens = [-1] * (end + 1)
+    state, open_at, i = "", -1, 0
+    while i < end:
+        c = text[i]
+        if c == "\\" and i + 1 < end:
+            opens[i + 1] = open_at
+            if text[i + 1] == '"' and state == "":
+                state, open_at = "e", i
+            elif text[i + 1] == '"' and state == "e":
+                state, open_at = "", -1
+            i += 2 if (state or text[i + 1] == '"') else 1
+            opens[i] = open_at
+            continue
+        if c == '"':
+            if state == "":
+                state, open_at = '"', i
+            elif state in ('"', "e"):
+                state, open_at = "", -1
+        elif c == "'":
+            if state == "" and (i == 0 or not text[i - 1].isalnum()):
+                state, open_at = "'", i
+            elif state == "'":
+                state, open_at = "", -1
+        i += 1
+        opens[i] = open_at
+    return opens
+
+
+_AUTHORITY_WINDOW = 2048
+
+
+def _open_authority(text: str, k: int) -> int:
+    """Where a URL began whose `user:password@` may still be unfinished at `text[:k]`:
+    the last `://` in the final 2 KB with no `/`, `@`, `?` or `#` after it. -1 otherwise."""
+    j = text.rfind("://", max(0, k - _AUTHORITY_WINDOW), k)
+    if j < 0 or any(c in "/@?#" for c in text[j + 3:k]):
+        return -1
+    while j > 0 and not (text[j - 1].isspace() or text[j - 1] in "\"'<([="):
+        j -= 1
+    return j
+
+
 def _trim_cut(text: str) -> tuple[str, str]:
     """A line cut at the cap may end inside a credential (`https://bob:hun`,
-    `"password":"hun`), which no rule then recognises: drop that last unfinished
-    piece, back to a space or one of `"',;&`. A sensitive field with an unclosed
-    quoted value is dropped from its name on (B-438). Returns (kept, dropped)."""
+    `"password":"hun`), which no rule then recognises. What is kept therefore ends
+    where nothing is left open (Q-146, B-438):
+
+    1. the last unfinished piece goes, back to a space or one of `"',;&`;
+    2. a sensitive field with an unclosed quoted value goes from its name on;
+    3. any other quoted string still open goes from its opening quote, because a value
+       may itself hold a space or a comma (`"password":"hunter two, and mo`), an escaped
+       quote, or follow an earlier one;
+    4. a URL whose `user:password@` may be unfinished goes from its scheme.
+
+    Each step only removes, so a cut line can lose a little harmless text (a plain
+    host name followed by words, within 2 KB of the cut). Returns (kept, dropped)."""
     k = len(text)
     while k > 0 and not (text[k - 1].isspace() or text[k - 1] in _CUT_KEEPS):
         k -= 1
     m = _OPEN_Q.search(text, 0, k)
     if m is not None:
         k = m.start()
+    opens = _open_quotes(text, k)
+    while True:
+        at = opens[k]
+        if at < 0:
+            at = _open_authority(text, k)
+        if at < 0 or at >= k:
+            break
+        k = at
     return text[:k], text[k:]
 
 
@@ -440,6 +515,21 @@ def main(argv: list[str], *, environ: Optional[dict] = None, clock=None,
         return 2
     first = version_line(env)
     say(first or "Worbus Server (no WORBUS_VERSION: a build from source)")
+    # Root first, before anything is made on disk (Q-147): lb-bot files albums into the
+    # music folder, and as uid 0 they would belong to root. The image sets no USER, so
+    # this is what a `docker run` with no `--user`, or a compose file that lost its
+    # `user:` line, gets. Root inside is not always root outside (rootless Docker, a
+    # user namespace), hence the switch, named in the refusal itself.
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        if _flag(env, "WORBUS_ALLOW_ROOT"):
+            say("running as root because WORBUS_ALLOW_ROOT is set")
+        else:
+            say("refusing to start: the server is running as root, so every album it files "
+                "would belong to root. Set the compose file's \"user:\" to your own uid and gid "
+                "(INSTALL.md, step 3), or pass --user to docker run, or set WORBUS_ALLOW_ROOT=true "
+                "if root in this container is not root on your machine.")
+            return 1
     root = Path(str(env.get("WORBUS_DATA") or "").strip() or "/data")
     secret_file = root / "hub" / SECRET_NAME
     try:

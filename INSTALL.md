@@ -55,6 +55,11 @@ One tracker for every piece.
    setting or the folder. A value that is set but wrong (a mistyped address, a wrong password) is not caught at
    the start: the `[hub]` and `[lb-bot]` lines say what failed.
 
+   The server also stops when it is started as root (a compose file without its `user:` line, or a plain
+   `docker run` with no `--user`): every album it filed would belong to root. Put `user:` back with your own uid
+   and gid (for `docker run`, pass `--user`). If root inside the container is not root on your machine (rootless Docker, a user namespace), add
+   `WORBUS_ALLOW_ROOT=true` to `.env` instead.
+
 The server listens on port **4790** for the apps, and on **8899** for lb-bot's own page (settings, placement and
 review; it asks for your Navidrome login). Remove the 8899 line in `compose.yaml` to keep that page off your
 network.

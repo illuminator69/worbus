@@ -953,7 +953,8 @@ def t_trim_cut_linear() -> list[str]:
     """The open-quote trim stays linear on adversarial 64 KB and 200,000-character lines."""
     f: list[str] = []
     for label, text in (("key=\"", 'key="' * 40000), ("escaped quotes", 'password="' + '\\"' * 100000),
-                        ("quoted names", '"password": "' * 15000), ("single", "key='" * 40000)):
+                        ("quoted names", '"password": "' * 15000), ("single", "key='" * 40000),
+                        ("unfinished URLs", "a:// " * 40000), ("escaped opens", '\\" x ' * 33333)):
         t0 = time.perf_counter()
         wl._trim_cut(text)
         took = time.perf_counter() - t0
@@ -1000,6 +1001,182 @@ def t_stop_request_takes_no_lock() -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+ROOT_REFUSAL = (
+    '[worbus] refusing to start: the server is running as root, so every album it files would '
+    'belong to root. Set the compose file\'s "user:" to your own uid and gid (INSTALL.md, step 3), '
+    'or pass --user to docker run, or set WORBUS_ALLOW_ROOT=true if root in this container is not '
+    'root on your machine.')
+ROOT_ALLOWED = "[worbus] running as root because WORBUS_ALLOW_ROOT is set"
+
+
+def _run_as_uid(uid: int, **env: str):
+    """main() with os.geteuid answering `uid`. Returns (rc or None if it kept running, lines,
+    whether the data root was made, whether a child started)."""
+    sc = Scratch(**env)
+    out = Capture()
+    real = os.geteuid
+    os.geteuid = lambda: uid
+    try:
+        th, result = run_main_in_thread(sc, FakeClock(), out)
+        th.join(5)
+        running = th.is_alive()
+        if running:
+            wait_for(lambda: wl.LAST_SUPERVISOR is not None, what="the supervisor")
+            wait_for(lambda: sc.lines("hub-starts") and sc.lines("lb-starts"), what="both children")
+        made = sc.root.exists()
+        started = bool(sc.lines("hub-starts") or sc.lines("lb-starts"))
+        if running:
+            wl.LAST_SUPERVISOR.request_stop()
+            th.join(60)
+        if "error" in result:
+            raise AssertionError(result["error"])
+        return (None if running else result.get("rc")), out.snapshot(), made, started
+    finally:
+        os.geteuid = real
+        sc.cleanup()
+
+
+def t_root_refused() -> list[str]:
+    f: list[str] = []
+    # Root with no switch, and with every value that is not "true": refused before anything
+    # is made on disk, and the refusal is the last line.
+    for label, env in (("no switch", {}), ("switch 1", {"WORBUS_ALLOW_ROOT": "1"}),
+                       ("switch yes", {"WORBUS_ALLOW_ROOT": "yes"}),
+                       ("switch empty", {"WORBUS_ALLOW_ROOT": ""}),
+                       ("switch false", {"WORBUS_ALLOW_ROOT": "false"})):
+        rc, lines, made, started = _run_as_uid(0, **env)
+        last = lines[-1] if lines else ""
+        if rc != 1:
+            f.append(f"root, {label}: main returned {rc!r}, expected 1")
+        if last != ROOT_REFUSAL:
+            f.append(f"root, {label}: the last line is {last!r}")
+        if made:
+            f.append(f"root, {label}: the data root was made before the refusal")
+        if started:
+            f.append(f"root, {label}: a child was started")
+    return f
+
+
+def t_root_allowed_by_switch() -> list[str]:
+    f: list[str] = []
+    example = (SERVER_DIR / ".env.example").read_text()
+    if "# WORBUS_ALLOW_ROOT=true" not in example:
+        f.append(".env.example does not list WORBUS_ALLOW_ROOT with the other optional settings")
+    for label, value in (("true", "true"), ("quoted by an env file", '"true"'), ("TRUE", "TRUE")):
+        rc, lines, _made, started = _run_as_uid(0, WORBUS_ALLOW_ROOT=value)
+        if rc is not None or not started:
+            f.append(f"root, switch {label}: the server did not start (rc {rc!r})")
+        if lines.count(ROOT_ALLOWED) != 1:
+            f.append(f"root, switch {label}: {lines.count(ROOT_ALLOWED)} 'running as root' lines, expected 1")
+        if ROOT_REFUSAL in lines:
+            f.append(f"root, switch {label}: refused all the same")
+    # Not root: neither sentence, with or without the switch.
+    for label, env in (("no switch", {}), ("with the switch", {"WORBUS_ALLOW_ROOT": "true"})):
+        rc, lines, _made, started = _run_as_uid(1000, **env)
+        if rc is not None or not started:
+            f.append(f"uid 1000, {label}: the server did not start (rc {rc!r})")
+        if any("root" in ln for ln in lines if ln.startswith("[worbus]")):
+            f.append(f"uid 1000, {label}: a launcher line mentions root: "
+                     f"{[ln for ln in lines if ln.startswith('[worbus]') and 'root' in ln]!r}")
+    return f
+
+
+def t_cut_never_keeps_part_of_a_quoted_secret() -> list[str]:
+    """Q-146: a line cut at the cap inside a quoted value that itself holds a space or one of
+    `"',;&` used to keep the value's first words (the walk back stopped at the first of them).
+    A sensitive field goes from its name on (B-438), so what stays is what stood before it."""
+    f: list[str] = []
+    cases = (
+        ('double-quoted value with spaces and a comma',
+         'ok {"user":"bob","password":"hunter two, and mo', '{"user":"bob",', "hunter"),
+        ('single-quoted value with a space',
+         "ok password='hunter two and mo", "ok ", "hunter"),
+        ('a value holding an ampersand and a semicolon',
+         'ok {"token":"abc&def;ghi jk', 'ok {', "abc"),
+    )
+    for label, text, must_keep, must_not_keep in cases:
+        kept, dropped = wl._trim_cut(text)
+        if kept + dropped != text:
+            f.append(f"{label}: kept + dropped is not the line")
+        if must_not_keep in kept:
+            f.append(f"{label}: part of the value is kept: {kept!r}")
+        if must_keep not in kept:
+            f.append(f"{label}: the words before the value were lost: {kept!r}")
+    # Unchanged where the quotes before the cut are balanced.
+    for text, want in (('a "b" c dee', 'a "b" c '), ("?t=abcdef", ""), ('say "hi", then go', 'say "hi", then '),
+                       ("it's fine and don't worry abc", "it's fine and don't worry ")):
+        kept, _dropped = wl._trim_cut(text)
+        if kept != want:
+            f.append(f"balanced {text!r}: kept {kept!r}, expected {want!r}")
+    return f
+
+
+def _secret_spans(text: str, redacted: str, mark: str) -> list[tuple[int, int]]:
+    """Where `redacted` has `mark`, what `text` had: the spans the redactor removes."""
+    spans, pos = [], 0
+    parts = redacted.split(mark)
+    for n, part in enumerate(parts):
+        at = text.index(part, pos) if part else pos
+        if n:
+            spans.append((pos, at if part or n < len(parts) - 1 else len(text)))
+        pos = at + len(part)
+    if len(parts) > 1 and not parts[-1]:
+        spans[-1] = (spans[-1][0], len(text))
+    return [(b, e) for b, e in spans if e > b]
+
+
+def t_cut_keeps_nothing_the_redactor_would_remove() -> list[str]:
+    """A line cut ANYWHERE must not show the start of something the redactor removes from the
+    whole line (review of 2026-11-14: an escaped quote, an earlier `\\"` flipping the count, an
+    apostrophe before a quoted value and a URL's user:password each kept the value's first
+    words). Run over every shared redaction vector and over multi-word shapes of the same
+    fields, at every cut position."""
+    f: list[str] = []
+    import json as _json
+    from worbus_redact import redact
+    vectors = _json.loads((SERVER_DIR / "tools" / "redaction-vectors.json").read_text())
+    mark = vectors["mark"]
+    lines = [c["input"] for c in vectors["cases"]] + [
+        'ok {"password":"hunter\\"two, and more"} tail',
+        '{"title":"Blue Monday 12\\"","password":"hunter two, and more"} tail',
+        "Couldn't connect: {'password': 'hunter two, and more'} tail",
+        "GET https://bob:pa ss@host/rest/ping tail",
+        'frame {\\"t\\":\\"hello\\", \\"token\\" : \\"tok nine, and more\\"} tail',
+        'body="{\\"user\\":\\"bob\\",\\"password\\":\\"hunter two\\"}" tail',
+        "password='hunter two and more' tail",
+    ]
+    for line in lines:
+        spans = _secret_spans(line, redact(line), mark)
+        if not spans and ("hunter" in line or "pa ss" in line or "tok nine" in line):
+            # A shape the redactor itself does not remove whole: the cut must still drop the
+            # value from its opening quote, or from the URL's scheme.
+            # (Only for a cut INSIDE the value: once its closing quote or the `@` is in the
+            # kept text the cut has nothing open to see; that the redactor passes such a
+            # whole line is its own gap, BACKLOG B-438.)
+            for word, end in (("hunter", "more"), ("pa ss", "@"), ("tok nine", "more")):
+                if word in line:
+                    spans = [(line.index(word), line.index(end, line.index(word)) + len(end))]
+            inside_only = True
+        else:
+            inside_only = False
+        for b, e in spans:
+            for i in range(b + 3, (e if inside_only else len(line))):
+                kept, dropped = wl._trim_cut(line[:i])
+                if kept + dropped != line[:i]:
+                    f.append(f"{line[:40]!r} cut at {i}: kept + dropped is not the line")
+                    break
+                probe = line[b:b + 3]
+                outside = line[:b] + line[e:]
+                if probe in outside:
+                    break                       # not distinctive in this line: cannot judge
+                shown = redact(kept)
+                if probe in shown:
+                    f.append(f"{line[:48]!r} cut at {i}: {probe!r}, the start of what the "
+                             f"redactor removes, is shown: {shown[-60:]!r}")
+                    break
+    return f
+
+
 TESTS = (
     ("fills_both_halves_from_three", t_fills_both_halves_from_three),
     ("env_wins_where_set", t_env_wins_where_set),
@@ -1020,6 +1197,10 @@ TESTS = (
     ("long_line_relayed", t_long_line_relayed),
     ("trim_cut_unclosed_quote", t_trim_cut_unclosed_quote),
     ("trim_cut_linear", t_trim_cut_linear),
+    ("root_refused", t_root_refused),
+    ("root_allowed_by_switch", t_root_allowed_by_switch),
+    ("cut_never_keeps_part_of_a_quoted_secret", t_cut_never_keeps_part_of_a_quoted_secret),
+    ("cut_keeps_nothing_the_redactor_would_remove", t_cut_keeps_nothing_the_redactor_would_remove),
 )
 
 
