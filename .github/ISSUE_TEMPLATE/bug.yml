@@ -24,7 +24,7 @@ body:
     attributes:
       label: Worbus Server version
       description: On the app's Server screen, or the first line of `docker logs worbus-server`.
-      placeholder: 0.10.0 (abc1234)
+      placeholder: 0.10.1 (abc1234)
     validations:
       required: true
   - type: input
