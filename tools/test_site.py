@@ -227,27 +227,28 @@ def pages_workflow() -> list[str]:
         if perms != {"pages": "write", "id-token": "write", "contents": "read"}:
             problems.append(f"permissions are {perms}")
         uses = [st["uses"] for job in doc["jobs"].values() for st in job["steps"] if "uses" in st]
-        for u in uses:
-            if not re.fullmatch(r"actions/[\w-]+@[0-9a-f]{40}", u):
-                problems.append(f"{u!r} is not pinned to a commit id (Q-147: a tag can be moved)")
-        text = (ROOT / ".github" / "workflows" / "pages.yml").read_text()
-        for line in text.splitlines():
-            if re.search(r"uses:\s*\S+@[0-9a-f]{40}", line) and not re.search(r"#\s*v\d+\s*$", line):
-                problems.append(f"a pinned step does not name its tag in a comment: {line.strip()!r}")
-        want = ["actions/checkout", "actions/configure-pages", "actions/upload-pages-artifact", "actions/deploy-pages"]
-        for w in want:
-            if not any(u.startswith(w + "@") for u in uses):
-                problems.append(f"no step uses {w}")
         steps = [st for job in doc["jobs"].values() for st in job["steps"]]
         up = [st for st in steps if st.get("uses", "").startswith("actions/upload-pages-artifact")]
         if not up or up[0].get("with", {}).get("path") != "site":
             problems.append("upload-pages-artifact path is not site")
     else:
         for needle in ("branches: [main]", "- 'site/**'", "- '.github/workflows/pages.yml'", "workflow_dispatch:", "pages: write",
-                       "id-token: write", "contents: read", "actions/configure-pages@v", "actions/upload-pages-artifact@v",
-                       "actions/deploy-pages@v", "path: site"):
+                       "id-token: write", "contents: read"):
             if needle not in text:
                 problems.append(f"workflow lacks {needle!r}")
+        uses = re.findall(r"^\s*(?:-\s+)?uses:\s*(\S+)", text, re.M)
+        if not re.search(r"uses:\s*actions/upload-pages-artifact@.*\n\s+with:\n\s+path: site\s*$", text, re.M):
+            problems.append("upload-pages-artifact path is not site")
+    # The steps' own rules hold whichever way the file was read.
+    for u in uses:
+        if not re.fullmatch(r"actions/[\w-]+@[0-9a-f]{40}", u):
+            problems.append(f"{u!r} is not pinned to a commit id (Q-147: a tag can be moved)")
+    for line in text.splitlines():
+        if re.search(r"uses:\s*\S+@[0-9a-f]{40}", line) and not re.search(r"#\s*v\d+\s*$", line):
+            problems.append(f"a pinned step does not name its tag in a comment: {line.strip()!r}")
+    for w in ("actions/checkout", "actions/configure-pages", "actions/upload-pages-artifact", "actions/deploy-pages"):
+        if not any(u.startswith(w + "@") for u in uses):
+            problems.append(f"no step uses {w}")
     if (SITE / "CNAME").exists():
         problems.append("site/CNAME exists; the domain is a Pages setting")
     return problems
