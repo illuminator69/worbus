@@ -38,7 +38,7 @@ body:
     attributes:
       label: Worbus for desktop version
       description: Worbus's menu › Version. Leave blank if you don't use it.
-      placeholder: 0.10.0 (abc1234)
+      placeholder: 0.10.1 (abc1234)
   - type: textarea
     id: what-happened
     attributes:
