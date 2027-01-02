@@ -92,7 +92,8 @@ Client → Hub : { "t":"hello", "auth": { "deviceSecret":"<from §3.3>" },   // 
                              "bridgedBy":"<owning-device-id|absent>" } }
 Hub → Client : { "t":"welcome", "deviceId":"<assigned-uuid>",
                  "features": ["cmdEcho", "actAck", "volumeTarget", "sleepTimer", "station",
-                              "stationEdits", "playOrder", "wishlistKind"],
+                              "stationEdits", "playOrder", "wishlistKind",
+                              "outsideCovers"],
                  "user": { "name":"bob", "admin":false, "primary":false },  // §3.3
                  "server": { "id":"<32 hex>", "name":"Worbus Server",
                              "publicUrl":"wss://hub.example.org",           // §3.4; optional
@@ -175,7 +176,7 @@ Hub → Client : { "t":"welcome", "deviceId":"<assigned-uuid>",
   `bad_action`, and a client keeps its local timer. `"wishlistKind"`: the hub forwards the
   `kind` of a `POST /lb/wishlist` add (§15 "Gaps asks"). A hub without it drops the
   key, so a gaps ask would land as an album ask; a client offers no gaps ask unless
-  it finds this.
+  it finds this. `"outsideCovers"`: the hub answers `GET /cover/release-group/<rgid>` (§20).
 - `welcome` is the first frame the hub writes on a connection: no `do` precedes it.
   It is the one reset point of the command echo, for both sides (§5.2).
 - A `hello` for a `device.id` whose previous socket is still open **replaces** that
@@ -2099,7 +2100,7 @@ empty list as "assume supported".
 - **`/api/cover/<id>`** — it serves *Navidrome* art keyed by a *Navidrome album
   id*, which a release the library lacks does not have. Art for unowned releases is
   `https://coverartarchive.org/release-group/<rgid>/front-250`, fetched directly by
-  the client. It would also put multi-megabyte bodies in a cache bounded by entry
+  the client (one that has no TLS asks the hub: §20). It would also put multi-megabyte bodies in a cache bounded by entry
   count, not bytes.
 - **`/api/tasks` and `/api/tasks/<id>`** — both go through lb-bot's
   `_review_snapshot()`, a deep copy of its entire multi-MB review state under a
@@ -4051,3 +4052,26 @@ that reaches these routes is lb-bot's job alone.
   hub in front of an older lb-bot lists `GET /lb/clip` and lb-bot answers 404. An app
   must therefore read a 404 on `/lb/clip` as "no clips on this server", not as an
   error, and `GET /lb/clip/audio`'s 404 `{"error": "no clip"}` as "this clip is gone".
+
+---
+
+## 20. Covers of albums the library lacks (`/cover/release-group/<rgid>`)
+
+For a client that cannot speak HTTPS, such as the PS5 app. Every other client fetches these
+from the Cover Art Archive itself and should keep doing so. Offer it only when
+`welcome.features` holds `"outsideCovers"`.
+
+`GET /cover/release-group/<rgid>` with the device's bearer. `rgid` is the release group's
+MusicBrainz id. There are no parameters: the caller never names an address.
+
+| Answer | Body |
+|---|---|
+| 200 | the front cover, at most 500 pixels wide, `image/jpeg` or `image/png`, unchanged |
+| 400 | `rgid` is not a MusicBrainz id |
+| 401 | no valid bearer |
+| 404 | `{"error": "no cover"}`; the hub asks again after six hours |
+| 502, 504 | the archive did not answer, or not in time; never remembered |
+
+The hub asks `coverartarchive.org` and follows its redirects only within `archive.org`, over
+HTTPS, sending nothing of the caller's. At most four covers are fetched at once, and up to
+32 MB of them stay in memory. lb-bot is not involved.
