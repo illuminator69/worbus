@@ -43,6 +43,7 @@ Clients connect to `ws://<host>:4790`.
 | `AUDIOMUSE_URL` | *(empty)* | AudioMuse-AI core API; unset disables the Tier-2 proxy |
 | `AUDIOMUSE_TOKEN` | *(empty)* | AudioMuse API token — server-side only, never sent to clients |
 | `LBBOT_URL` | *(empty)* | lb-bot base URL; unset disables the `/lb/*` proxy and hides the surface in every client. The hub calls it with `Authorization: Bearer <HUB_TOKEN>`, so lb-bot's `LB_BOT_HUB_TOKEN` must be this `HUB_TOKEN` (and its `LB_BOT_HUB_URL` this hub's http:// address; both required on lb-bot since Worbus P1) |
+| `COVER_ART_URL` | `https://coverartarchive.org` | where covers of albums outside the library come from (`/cover/…`, PROTOCOL §20); only tests need to change it |
 | `LBBOT_WEB_URL` | `LBBOT_URL`, unless that is loopback | where a person opens lb-bot's web UI, for the clients' "Open in lb-bot" links. Set it when `LBBOT_URL` is a Docker-internal name. A loopback `LBBOT_URL` (the Worbus Server's `127.0.0.1:8899`) is never offered: the hub sends `""` and each client builds the link from its own server address, at home only |
 | `WORBUS_VERSION`, `WORBUS_COMMIT` | unset | set by the Worbus Server image's build args; the hub sends `welcome.server.version` (`0.4.0 (678af87)`) and logs `Worbus Server <version>` first. Unset, no `version` key |
 | `PREVIEW_URL` | *(empty)* | the preview sidecar as the hub reaches it; unset disables `/preview/*` (`../preview/README.md`) |

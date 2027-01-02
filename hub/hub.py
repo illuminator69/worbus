@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -238,7 +238,7 @@ ECHO_BACKSTOP = 12.0
 # hub drops it, so a gaps ask would reach lb-bot as an album ask and download a
 # whole album the library already partly owns; without it a client offers no gaps ask.
 HUB_FEATURES = ["cmdEcho", "actAck", "volumeTarget", "sleepTimer", "station",
-                "stationEdits", "playOrder", "wishlistKind"]
+                "stationEdits", "playOrder", "wishlistKind", "outsideCovers"]
 # "I publish my play order and adopt yours." Between this hub and a device that
 # says so: its `act:setQueue` carries `shuffle` + `order` (a permutation of that
 # frame's rows, in play order; null when not shuffled), which replace the session's
@@ -3947,6 +3947,149 @@ def _http_response(status: int, body: bytes, ctype: str) -> tuple:
 
 def _http_json(status: int, payload: dict) -> tuple:
     return _http_response(status, json.dumps(payload).encode(), "application/json")
+
+
+# --------------------------------------------------------------------------- #
+# Covers of albums the library lacks (PROTOCOL §20)
+#
+# The clients with a browser's abilities fetch these from the Cover Art Archive
+# themselves. The PS5 app cannot: it has no TLS. So the hub hands it the picture,
+# by the release group's MusicBrainz id and nothing else: the caller names no
+# address, and the hub sends nothing of the caller's. Kept apart from HttpProxy,
+# whose cache is bounded by entries, not bytes, and which never leaves the
+# configured services.
+#
+# The archive answers with redirects into archive.org's storage. `_UPSTREAM_OPENER`
+# follows none, so each hop is taken here, and only within archive.org.
+# --------------------------------------------------------------------------- #
+COVER_ART_URL = os.environ.get("COVER_ART_URL", "https://coverartarchive.org").rstrip("/")
+COVER_MAX_BYTES = 2 * 1024 * 1024
+COVER_CACHE_BYTES = 32 * 1024 * 1024
+COVER_MISS_TTL = 6 * 3600.0        # "no cover" is asked again after this
+COVER_MAX_KEPT = 2000              # covers and misses together
+COVER_MAX_HOPS = 5
+COVER_INFLIGHT = 4
+COVER_HOP_TIMEOUT = 15             # seconds per socket operation
+COVER_TIMEOUT = 45                 # for one request, its wait for a slot included
+_COVER_PREFIX = "/cover/release-group/"
+_MBID_RE = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+def _cover_next(url: str, location: Optional[str]) -> Optional[str]:
+    """Where a redirect from `url` may be followed to, or None: the archive's own
+    origin, or archive.org and its storage hosts, always over HTTPS."""
+    if not location:
+        return None
+    try:
+        to = urllib.parse.urljoin(url, location)
+        parts = urllib.parse.urlsplit(to)
+        own = urllib.parse.urlsplit(COVER_ART_URL)
+        if (parts.scheme, parts.netloc) == (own.scheme, own.netloc):
+            return to
+        host = parts.hostname or ""
+        if parts.scheme not in ("http", "https") or parts.username is not None:
+            return None
+        if parts.port not in (None, 80 if parts.scheme == "http" else 443):
+            return None
+    except ValueError:
+        return None
+    if host != "archive.org" and not host.endswith(".archive.org"):
+        return None
+    return urllib.parse.urlunsplit(("https", host, parts.path, parts.query, ""))
+
+
+def _cover_fetch_blocking(rgid: str) -> tuple[int, bytes, str]:
+    """One cover from the archive, off the event loop: 200 with the picture, 404
+    where there is none, 502 for everything else."""
+    def failed(why: str) -> tuple[int, bytes, str]:
+        log(f"cover {rgid}: {why}")
+        return 502, b'{"error": "the Cover Art Archive did not answer"}', "application/json"
+
+    url = f"{COVER_ART_URL}/release-group/{rgid}/front-500"
+    for _ in range(COVER_MAX_HOPS):
+        req = urllib.request.Request(url, headers={"User-Agent": "worbus-hub", "Accept": "image/*"})
+        try:
+            with _UPSTREAM_OPENER.open(req, timeout=COVER_HOP_TIMEOUT) as r:
+                data = r.read(COVER_MAX_BYTES + 1)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 404:
+                return 404, b'{"error": "no cover"}', "application/json"
+            to = _cover_next(url, e.headers.get("Location")) if e.code in _REDIRECT_CODES else None
+            if to is None:
+                return failed(f"status {e.code} from {_url_for_log(url)}")
+            url = to
+            continue
+        except Exception as e:  # noqa: BLE001 (any fault of the network is an outage)
+            return failed(type(e).__name__)
+        if len(data) > COVER_MAX_BYTES:
+            return failed("the picture is too large")
+        if data.startswith(b"\xff\xd8\xff"):
+            return 200, data, "image/jpeg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return 200, data, "image/png"
+        return failed("the answer is no picture")
+    return failed("too many redirects")
+
+
+class CoverStore:
+    """Fetched covers in memory, the last used at the end; one fetch per cover."""
+
+    def __init__(self) -> None:
+        self._kept: OrderedDict[str, tuple[int, float, bytes, str]] = OrderedDict()
+        self._bytes = 0
+        self._running: dict[str, asyncio.Task] = {}
+        self._slots = asyncio.Semaphore(COVER_INFLIGHT)
+
+    async def get(self, rgid: str) -> tuple[int, bytes, str]:
+        kept = self._kept.get(rgid)
+        if kept is not None and time.monotonic() < kept[1]:
+            self._kept.move_to_end(rgid)
+            return kept[0], kept[2], kept[3]
+        task = self._running.get(rgid)
+        if task is None:
+            task = asyncio.create_task(self._fetch(rgid))
+            self._running[rgid] = task
+            task.add_done_callback(lambda _: self._running.pop(rgid, None))
+        # Shielded: a client that leaves does not end it for the others.
+        return await asyncio.wait_for(asyncio.shield(task), COVER_TIMEOUT)
+
+    async def _fetch(self, rgid: str) -> tuple[int, bytes, str]:
+        async with self._slots:
+            status, data, ctype = await asyncio.to_thread(_cover_fetch_blocking, rgid)
+        if status in (200, 404):
+            self._keep(rgid, status, data, ctype)
+        return status, data, ctype
+
+    def _keep(self, rgid: str, status: int, data: bytes, ctype: str) -> None:
+        old = self._kept.pop(rgid, None)
+        self._bytes += len(data) - (len(old[2]) if old else 0)
+        until = float("inf") if status == 200 else time.monotonic() + COVER_MISS_TTL
+        self._kept[rgid] = (status, until, data, ctype)
+        while self._kept and (self._bytes > COVER_CACHE_BYTES or len(self._kept) > COVER_MAX_KEPT):
+            _, (_, _, gone, _) = self._kept.popitem(last=False)
+            self._bytes -= len(gone)
+
+
+COVERS = CoverStore()
+
+
+async def _handle_cover(protocol: Any, raw_path: str, headers: Any, method: str) -> Optional[tuple]:
+    """`GET /cover/release-group/<rgid>`; None for every other path."""
+    path = raw_path.partition("?")[0]
+    if not path.startswith(_COVER_PREFIX):
+        return None
+    if method != "GET":
+        return _http_json(405, {"error": "method not allowed"})
+    if _request_caller(headers) is None:
+        return _http_json(401, {"error": "unauthorized"})
+    rgid = path[len(_COVER_PREFIX):].lower()
+    if not _MBID_RE.match(rgid):
+        return _http_json(400, {"error": "not a MusicBrainz release group id"})
+    try:
+        return _http_response(*await COVERS.get(rgid))
+    except asyncio.TimeoutError:
+        return _http_json(504, {"error": "the Cover Art Archive took too long"})
 
 
 async def _read_body(protocol: Any, headers: Any) -> Optional[bytes]:
@@ -11008,6 +11151,9 @@ def _build_proxy_protocol() -> Optional[type]:
             if result is None:
                 result = await _handle_lb_index(self, path, request_headers,
                                                 self.http_method)
+            if result is None:
+                result = await _handle_cover(self, path, request_headers,
+                                             self.http_method)
             if result is None:
                 for proxy in PROXIES:
                     result = await proxy.handle(self, path, request_headers,
